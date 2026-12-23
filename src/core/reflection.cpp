@@ -1,5 +1,6 @@
 #include "reflection.h"
 
+#include <set>
 #include <algorithm>
 #include <cstring>
 
@@ -303,10 +304,17 @@ void Reflection::indexFunctions() {
             auto c = byAddr_.find(o.outer);
             w = owner.emplace(o.outer, c == byAddr_.end() ? "" : name(objs_[c->second].fname)).first;
         }
-        if (w->second.rfind("BCS_", 0) != 0) continue;
+        // funzioni del gioco ("Classe.Nome"), poche del motore ("@Classe.Nome") e quelle Blueprint della lavagna
+        static const std::set<std::string> kEngine = {"Actor", "Character", "CharacterMovementComponent", "PlayerCameraManager"};
+        const std::string& own = w->second;
+        std::string key;
+        if (own.rfind("BCS_", 0) == 0) key = strip(own);
+        else if (kEngine.count(own)) key = "@" + own;
+        else if (own == "BP_Board_C") key = own;
+        else continue;
         Function f;
         f.addr = o.addr;
-        funcs_[strip(w->second) + "." + name(o.fname)] = f;
+        funcs_[key + "." + name(o.fname)] = f;
     }
     objs_.clear();
     objs_.shrink_to_fit();
@@ -350,7 +358,8 @@ ResolveReport Reflection::resolve(const Log& log) {
     // classi e CDO che ci interessano, in un'unica passata
     std::map<std::string, u64> cls;
     for (auto& c : schemaClasses()) cls[c.name] = 0;
-    cls["@Actor"] = cls["@WorldSettings"] = 0;
+    for (auto& f : schemaFields())
+        if (f.name[0] == '@') cls[std::string(f.name).substr(0, std::string(f.name).find('.'))] = 0;  // classi del motore
     for (auto& o : objs_) {
         bool cdo = (o.flags & kFlagCDO) != 0;
         auto meta = byAddr_.find(o.cls);
@@ -367,8 +376,8 @@ ResolveReport Reflection::resolve(const Log& log) {
             if (n.rfind("BCS_", 0) == 0) {
                 auto it = cls.find(n.substr(4));
                 if (it != cls.end()) it->second = o.addr;
-            } else if (n == "Actor" || n == "WorldSettings") {
-                cls["@" + n] = o.addr;
+            } else if (auto it = cls.find("@" + n); it != cls.end()) {
+                it->second = o.addr;
             }
         }
     }

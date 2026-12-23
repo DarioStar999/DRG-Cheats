@@ -32,6 +32,11 @@ const CatInfo kCats[] = {
     {"Regole", "Rules", "I numeri su cui si regge la partita", "The numbers the game is built on", "M 12 4 L 12 20 M 8 20 L 16 20 M 4.5 7 L 19.5 7 M 5.5 7 L 3 13.5 L 8 13.5 Z M 18.5 7 L 16 13.5 L 21 13.5 Z"},
     {"Esplorazione", "Exploration", "Ricerche, conigli, anime e oggetti", "Searches, rabbits, souls and items", "O 12 12 8.5 M 15.5 8.5 L 13.5 13.5 L 8.5 15.5 L 10.5 10.5 Z"},
     {"Mondo e dati", "World and save", "Tempo, visuale, effetti e snapshot", "Time, view, effects and snapshots", "O 12 12 8.5 M 12 7 L 12 12 L 15.5 14"},
+    {"Trick e mazzo", "Tricks and deck", "Costruisci la mano e il mazzo che vuoi", "Build the hand and the deck you want", "M 4 7 L 12 4.5 L 16 17 L 8 19.5 Z M 14.5 5 L 20 5 L 20 18.5 L 17.5 18.5"},
+    {"Divertimento", "Fun", "Esperimenti inutili e bellissimi", "Useless, beautiful experiments", "O 12 12 8.5 M 8 14 C 9.5 17 14.5 17 16 14 M 9 9 L 9 10 M 15 9 L 15 10"},
+    {"Sfide estreme", "Hard mode", "Funzioni contro di te, per chi vince troppo", "Features against you, for those who win too much", "M 12 3 C 13 7 18 9 18 14.5 C 18 18 15.5 20.5 12 20.5 C 8.5 20.5 6 18 6 14.5 C 6 12 7.5 10.5 8.5 9 C 9 11 10 11.5 10.5 11.5 C 11.5 9 11 6 12 3 Z"},
+    {"Stile", "Style", "Colori, telecamera, musica e dialoghi", "Colours, camera, music and dialogue", "M 4 8 L 20 8 L 20 19 L 4 19 Z M 8 8 L 9.5 5 L 14.5 5 L 16 8 O 12 13.5 3"},
+    {"Combo", "Combos", "Un tocco, più funzioni insieme", "One tap, several features at once", "M 12 3.5 L 20.5 8 L 12 12.5 L 3.5 8 Z M 3.5 12 L 12 16.5 L 20.5 12 M 3.5 16 L 12 20.5 L 20.5 16"},
 };
 
 std::string lower(std::string s) { for (auto& c : s) c = char(tolower((unsigned char)c)); return s; }
@@ -354,17 +359,18 @@ void App::titlebar(Rect r) {
 
 void App::sidebar(Rect r) {
     c_.glass(r, 16, 0.9f);
-    float y = r.y + 10;
+    float y = r.y + 8;
+    const float sp = std::min(43.f, (r.h - 24) / (int(Cat::Count) + 2)), ih = sp - 3;  // tutte le voci ci stanno sempre
     auto item = [&](int id, const std::string& name, const char* icon, int badge) {
-        Rect b{r.x + 8, y, r.w - 16, 40};
+        Rect b{r.x + 8, y, r.w - 16, ih};
         bool sel = page_ == id && search_.empty();
         float t = anim(hashOf(1, id), sel ? 1.f : hot(b) ? 0.4f : 0.f);
         if (t > 0.01f) { c_.fillV(b, 11, {1, 1, 1, 0.20f * t}, {1, 1, 1, 0.08f * t}); c_.strokeV(b, 11, {1, 1, 1, 0.40f * t}, {1, 1, 1, 0.05f * t}); }
-        c_.icon(icon, {b.x + 11, b.y + 11, 18, 18}, sel ? accent() : kMuted, 1.6f);
+        c_.icon(icon, {b.x + 11, b.y + ih / 2 - 9, 18, 18}, sel ? accent() : kMuted, 1.6f);
         c_.text(name, {b.x + 39, b.y, b.w - 66, b.h}, 13, sel ? kText : kMuted, 600);
-        if (badge) { c_.fill({b.r() - 28, b.y + 11, 19, 18}, 9, accent().alpha(0.95f)); c_.text(std::to_string(badge), {b.r() - 28, b.y + 11, 19, 18}, 11, Color::hex(0x1C0E18), 700, Align::Center); }
+        if (badge) { c_.fill({b.r() - 28, b.y + ih / 2 - 9, 19, 18}, 9, accent().alpha(0.95f)); c_.text(std::to_string(badge), {b.r() - 28, b.y + ih / 2 - 9, 19, 18}, 11, Color::hex(0x1C0E18), 700, Align::Center); }
         if (click(b)) { page_ = id; scroll_ = target_ = 0; search_.clear(); buf_.clear(); if (edit_ != -1) commitEdit(true); }
-        y += 43;
+        y += sp;
     };
     item(kHome, L("Panoramica", "Overview"), kIcHome, 0);
     for (int i = 0; i < int(Cat::Count); i++) {
@@ -372,7 +378,7 @@ void App::sidebar(Rect r) {
         for (size_t k = 0; k < st_.f.size(); k++) n += st_.f[k].on && int(e_.features()[k].cat) == i;
         item(i, L(kCats[i].it, kCats[i].en), kCats[i].icon, n);
     }
-    y = r.b() - 51;
+    y = r.b() - sp - 5;
     item(kSettings, L("Impostazioni", "Settings"), kIcGear, 0);
 }
 
@@ -398,8 +404,11 @@ void App::card(int i, Rect r) {
     bool cap = capture_ == i, fav = s_.favs.count(f.id) != 0;
     std::string key = cap ? L("premi un tasto", "press a key") : k != s_.keys.end() ? keyName(k->second) : "";
     float kw = key.empty() ? 24.f : c_.measure(key, 10.5f, 600) + 14;
-    float nw = std::min(c_.measure(name, 14, 600) + 2, tw - kw - 34);
-    c_.text(name, {r.x + 16, r.y + 11, nw, 20}, 14, usable ? kText : kMuted, 600);
+    // lo spazio per tasto e stella si toglie al titolo solo quando ci sono
+    float room = tw - (!key.empty() ? kw + 8 : h ? 28.f : 0.f) - (h ? 28.f : fav ? 26.f : 0.f);
+    float ns = 14, nw = c_.measure(name, ns, 600) + 2;
+    if (nw > room) { ns = std::max(12.f, ns * room / nw); nw = std::min(c_.measure(name, ns, 600) + 2, room); }
+    c_.text(name, {r.x + 16, r.y + 11, nw, 20}, ns, usable ? kText : kMuted, 600);
     Rect kr{r.x + 16 + nw + 8, r.y + 12, kw, 18};
     if (!key.empty()) { c_.fill(kr, 5, cap ? a.alpha(0.35f) : Color{0, 0, 0, 0.26f}); c_.stroke(kr, 5, cap ? a : Color{1, 1, 1, 0.20f}); c_.text(key, kr, 10.5f, cap ? kText : kMuted, 600, Align::Center); }
     else if (h) c_.icon(kIcKey, {kr.x + 4, kr.y + 1, 16, 16}, hot(kr) ? kText : kFaint, 1.3f);

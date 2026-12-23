@@ -48,6 +48,7 @@ using O = u8*;
 template <class T> static T& at(O o, u32 off) { return *(T*)(o + off); }
 
 static O make(u64* vt, O cls, const std::string& name, O outer, u32 flags = 0, size_t size = 0x900) {
+    if (name.find("PlayerCameraManager") != std::string::npos) size = 0x2C00;
     O o = (O)HeapAlloc(GetProcessHeap(), HEAP_ZERO_MEMORY, size);
     int i = gObjects.num++;
     at<u64>(o, 0) = (u64)vt; at<u32>(o, 8) = flags; at<int>(o, 0xC) = i;
@@ -66,6 +67,7 @@ static DWORD gMain;
 extern "C" void fakeProcessEvent(O obj, O func, u8* params) {
     auto it = gFuncs.find(func);
     if (it == gFuncs.end() || GetCurrentThreadId() != gMain) { gCalls += "BAD "; return; }
+    if (gCalls.size() > 60000) gCalls = (gCalls.find("BAD") != std::string::npos ? "BAD " : "") + gCalls.substr(50000);
     it->second.body(obj, params);
 }
 // contiene gli stessi due test su FunctionFlags che il menu cerca nel codice vero
@@ -93,7 +95,7 @@ static const char* typeName(char t) {
     switch (t) {
         case 'i': return "IntProperty"; case 'f': return "FloatProperty"; case 'b': return "BoolProperty";
         case 'o': return "ObjectProperty"; case 'a': return "ArrayProperty"; case 'n': return "NameProperty";
-        case 'd': return "DoubleProperty"; default: return "EnumProperty";
+        case 'd': return "DoubleProperty"; case 'v': case 'c': return "StructProperty"; default: return "EnumProperty";
     }
 }
 
@@ -116,8 +118,8 @@ static void function(const char* full, const char* sig, std::function<void(O, u8
     for (size_t i = 0; i < x.size();) {
         size_t e = x.find(' ', i); if (e == std::string::npos) e = x.size();
         char t = x[i]; std::string n = x.substr(i + 2, e - i - 2);
-        u32 sz = t == 'b' ? 1 : t == 'o' || t == 'n' ? 8 : 4;
-        off = (off + sz - 1) & ~(sz - 1);
+        u32 sz = t == 'b' || t == 'y' ? 1 : t == 'o' || t == 'n' ? 8 : t == 'v' ? 24 : t == 'c' ? 16 : 4, al = t == 'v' ? 8 : t == 'c' ? 4 : sz;
+        off = (off + al - 1) & ~(al - 1);
         property(f, typeName(t), n, off);
         fn.p[n] = off; off += sz; i = e + 1;
     }
@@ -167,14 +169,15 @@ int main(int argc, char** argv) {
         gVtOf[c.name] = gVt[vi++];
         gCls[c.name] = make(gVt[1], gClass, std::string("BCS_") + c.name, gPkg);
     }
-    gCls["@Actor"] = make(gVt[1], gClass, "Actor", gPkg);
-    gCls["@WorldSettings"] = make(gVt[1], gClass, "WorldSettings", gPkg);
+    for (auto n : {"Actor", "WorldSettings", "Character", "CharacterMovementComponent", "PlayerCameraManager"}) gCls[std::string("@") + n] = make(gVt[1], gClass, n, gPkg);
+    gCls["BP_Board_C"] = make(gVt[1], gClass, "BP_Board_C", gPkg);
+    u32 engineOff = 0x4A0;
     bool renamed = argc > 2;  // simula un campo sparito dopo un update
     for (auto& f : kFields) {
         std::string n = f.name;
         size_t d = n.find('.');
         if (n[0] == '!') continue;
-        gOff[n] = n[0] == '@' ? (f.offset ? f.offset : 0x4A0) : f.offset + kShift;
+        gOff[n] = n[0] == '@' ? (f.offset ? f.offset : (engineOff += 8)) : f.offset + kShift;
         property(gCls[n.substr(0, d)], typeName(f.type), renamed && n == "SaveGame.Coins" ? "Money" : n.substr(d + 1), gOff[n]);
     }
     for (auto& c : kClasses) make(gVtOf[c.name], gCls[c.name], std::string("Default__BCS_") + c.name, gPkg, 0x10);
@@ -196,6 +199,7 @@ int main(int argc, char** argv) {
     O gi = make(gVt[1], object, "GameInstance", nullptr);
     O pp = inst("PlayerProgressSubsystem", gi), sv = inst("SaveGame", gi), mg = inst("MainGameSubsystem", world);
     O ru = inst("MainGameRuleDataAsset", gPkg), sr = inst("SearchModeSubsystem", world), us = inst("GameUserSettings", gTransient);
+#define ST_ "DrinkerStatusComponent."
 #define PP "PlayerProgressSubsystem."
 #define ST "DrinkerStatusComponent."
 #define RU "MainGameRuleDataAsset."
@@ -207,15 +211,25 @@ int main(int argc, char** argv) {
     I(mg, "MainGameSubsystem.FamRuleGauge") = 4; I(mg, "MainGameSubsystem.CurrentTurn") = 3;
     I(sr, "SearchModeSubsystem.CurrentCanSearchCount") = 3; F<u8>(us, "GameUserSettings.bSpecialScreenEffect") = 1;
     O ws = inst("WorldSettings", level); F<float>(ws, "@WorldSettings.TimeDilation") = 1;
-    F<float>(inst("SearchModeCharacter", level), "@Actor.CustomTimeDilation") = 1;
+    O walker = inst("SearchModeCharacter", level), move = make(gVt[1], gCls["@CharacterMovementComponent"], "CharMoveComp", walker);
+    F<float>(walker, "@Actor.CustomTimeDilation") = 1; F<O>(walker, "@Character.CharacterMovement") = move;
+    F<float>(move, "@CharacterMovementComponent.GravityScale") = 1; F<float>(move, "@CharacterMovementComponent.MaxWalkSpeed") = 600;
+    O cam = inst("GameplayCamerasPlayerCameraManager", level); F<float>(cam, "GameplayCamerasPlayerCameraManager.SearchCameraFOVOverride") = 90;
+    inst("Board", level); inst("AudioSubsystem", gi); inst("AudioDirector_MainGame", level); inst("NegaPulseSubsystem", world); inst("InteractObject_Rabbit", level); inst("InteractObject", level);
+    O ai = inst("BartenderSelectGlassAlgorithmDataAsset", gPkg), fs = inst("FamSkillItemDataAsset", gPkg), ip = inst("InteractPointDataAsset", gPkg);
+    F<float>(ai, "BartenderSelectGlassAlgorithmDataAsset.AmarettoPickChance") = 0.5f; I(fs, "FamSkillItemDataAsset.RequiredFamAlcoholPercent") = 30; F<u8>(ip, "InteractPointDataAsset.bIsSpendSearchCost") = 1;
+    I(fc, ST_ "DefaultAlcoholMax") = 79; I(pc, ST_ "DefaultAlcoholMax") = 48; I(fc, ST_ "LevelUpThreshold") = I(pc, ST_ "LevelUpThreshold") = 20;
+    struct V3 { double x, y, z; };
+    static std::map<O, V3> scale, rot; static std::map<O, bool> hidden; static int added = 0, tricksAdded = 0, handed = 0, bursts = 0, hops = 0, flying = 0; static float fade = 0;
+    auto get3 = [](std::map<O, V3>& m, O o, double d) -> V3& { return m.emplace(o, V3{d, d, d}).first->second; };
     inst("DrunkEffectPostProcess", level); inst("GamePhaseSubsystem", world); O souls = inst("SoulSubsystem", gi);
     std::vector<O> drinks, tricks;
     for (int i = 0; i < 90; i++) {
         O d = inst("DrinkDataAsset", i == 89 ? gTransient : gPkg); drinks.push_back(d);
-        F<u8>(d, "DrinkDataAsset.bIsEnabled") = i % 9 != 0; I(d, "DrinkDataAsset.DrinkID") = i; I(d, "DrinkDataAsset.Alcohol") = I(d, "DrinkDataAsset.FinalAlcohol") = 1 + i % 13; I(d, "DrinkDataAsset.TP") = i % 5;
+        F<u8>(d, "DrinkDataAsset.bIsEnabled") = i % 9 != 0; I(d, "DrinkDataAsset.DrinkID") = i; I(d, "DrinkDataAsset.Alcohol") = I(d, "DrinkDataAsset.FinalAlcohol") = 1 + i % 13; I(d, "DrinkDataAsset.TP") = i % 5; F<u8>(d, "DrinkDataAsset.bIsSpecial") = i % 4 == 0;
     }
     for (int i = 0; i < 6; i++) { O g = inst("Glass", level); F<O>(g, "Glass.DrinkData") = drinks[i * 7 + 3]; F<u8>(g, "Glass.bIsKnownToBartender") = 1; F<u8>(g, "Glass.bIsKnownToPlayer") = i == 1; }
-    for (int i = 0; i < 8; i++) { O t = inst("SkillItemDataAsset", gPkg); tricks.push_back(t); I(t, "SkillItemDataAsset.SkillItemID") = 100 + i; I(t, "SkillItemDataAsset.RequiredAlcohol") = 10; F<u8>(t, "SkillItemDataAsset.bIsSealed") = i == 2; }
+    for (int i = 0; i < 8; i++) { O t = inst("SkillItemDataAsset", gPkg); tricks.push_back(t); I(t, "SkillItemDataAsset.SkillItemID") = 100 + i; I(t, "SkillItemDataAsset.RequiredAlcohol") = 10; F<u8>(t, "SkillItemDataAsset.bIsSealed") = i == 2; F<u8>(t, "SkillItemDataAsset.bIsEnabled") = i < 6; F<u8>(t, "SkillItemDataAsset.bIsSpecial") = i % 3 == 1; I(t, "SkillItemDataAsset.RandomDrawRate") = 10 * (i + 1); }
     at<O>(pp, gOff[PP "CurrentSkillItems"]) = (O)tricks.data(); at<int>(pp, gOff[PP "CurrentSkillItems"] + 8) = 8;
     for (int i = 0; i < 20; i++) { O s = inst("SoulDataAsset", gPkg); F<u8>(s, "SoulDataAsset.bIsEnabled") = 1; F<u32>(s, "SoulDataAsset.SoulID") = fname("Soul_" + std::to_string(i)); I(s, "SoulDataAsset.RequiredCoin") = 50; }
     for (int i = 0; i < 4; i++) { O s = inst("KeyItemDataAsset", gPkg); F<u8>(s, "KeyItemDataAsset.bIsEnabled") = 1; F<u32>(s, "KeyItemDataAsset.KeyItemID") = fname("Key_" + std::to_string(i)); }
@@ -258,6 +272,44 @@ int main(int argc, char** argv) {
     function("GameUserSettings.SetSearchFieldOfView", "i:Degrees", [](O, u8* p, P) { gCalls += std::to_string(*(int*)p) + " "; });
     function("GameUserSettings.SetSearchMoveSpeedPercent", "i:Percent", [](O, u8* p, P) { gCalls += std::to_string(*(int*)p) + " "; });
 
+    // --- seconda parte del catalogo
+    auto adder = [&](const char* fn, const char* param, const char* field) {
+        std::string pn = param, fl = field;
+        function(fn, (std::string("i:") + param).c_str(), [=](O o, u8* p, P m) { I(o, fl.c_str()) += *(int*)(p + m[pn]); });
+    };
+    adder(ST "AddCurrentAlcohol", "Value", ST "AlcoholCurrent"); adder(PP "AddCoin", "DeltaCoin", PP "CurrentCoins"); adder(PP "AddLP", "DeltaLP", PP "CurrentLP");
+    adder(PP "AddPlayerLevel", "Value", PP "CurrentPlayerLevel"); adder(PP "AddAlcoholMax", "DeltaAlcoholMax", PP "CurrentAlcoholMax");
+    adder("MainGameSubsystem.AddCurrentTurn", "Value", "MainGameSubsystem.CurrentTurn"); adder("MainGameSubsystem.AddFamRuleGauge", "Amount", "MainGameSubsystem.FamRuleGauge");
+    function("@Actor.GetActorScale3D", "v:ReturnValue", [=](O o, u8* p, P m) { *(V3*)(p + m["ReturnValue"]) = get3(scale, o, 1); });
+    function("@Actor.SetActorScale3D", "v:NewScale3D", [=](O o, u8* p, P m) { get3(scale, o, 1) = *(V3*)(p + m["NewScale3D"]); });
+    function("@Actor.K2_GetActorRotation", "v:ReturnValue", [=](O o, u8* p, P m) { *(V3*)(p + m["ReturnValue"]) = get3(rot, o, 0); });
+    function("@Actor.K2_SetActorRotation", "v:NewRotation b:bTeleportPhysics b:ReturnValue", [=](O o, u8* p, P m) { get3(rot, o, 0) = *(V3*)(p + m["NewRotation"]); });
+    function("@Actor.K2_GetActorLocation", "v:ReturnValue", [](O, u8* p, P m) { *(V3*)(p + m["ReturnValue"]) = {10, 20, 30}; });
+    function("@Actor.K2_TeleportTo", "v:DestLocation v:DestRotation b:ReturnValue", [](O, u8* p, P m) { V3 l = *(V3*)(p + m["DestLocation"]); gCalls += l.x == 10 && l.y == 20 && l.z == 30 ? "there " : "BAD "; });
+    function("@Actor.SetActorHiddenInGame", "b:bNewHidden", [](O o, u8* p, P) { hidden[o] = *p; });
+    function("@Actor.SetActorEnableCollision", "b:bNewActorEnableCollision", [](O, u8*, P) {});
+    function("@Character.Jump", "", [](O, u8*, P) { hops++; });
+    function("@Character.LaunchCharacter", "v:LaunchVelocity b:bXYOverride b:bZOverride", [](O, u8* p, P m) { gCalls += ((V3*)p)->z == 1500 && p[m["bZOverride"]] ? "up " : "BAD "; });
+    function("@CharacterMovementComponent.SetMovementMode", "y:NewMovementMode y:NewCustomMode", [=](O o, u8* p, P) { flying = o == move && *p == 5; });
+    function("@PlayerCameraManager.StartCameraFade", "f:FromAlpha f:ToAlpha f:Duration c:Color b:bShouldFadeAudio b:bHoldWhenFinished", [](O, u8* p, P m) { fade = *(float*)(p + m["ToAlpha"]); if (((float*)(p + m["Color"]))[3] != 1) gCalls += "BAD "; });
+    function("@PlayerCameraManager.StopCameraFade", "", [](O, u8*, P) { fade = 0; });
+    function("Board.TriggerLiquidBurst", "y:Side i:Count", [](O, u8* p, P m) { bursts += *(int*)(p + m["Count"]); });
+    function("Board.SetLiquidTargetFill", "y:Side f:Fill01", [](O, u8*, P) {});
+    function("MainGameSubsystem.AddDrinkToDeckRandom", "o:DrinkData b:bUseDuplicate i:ReturnValue", [&](O, u8* p, P) { for (O d : drinks) added += d == *(O*)p; });
+    function("MainGameSubsystem.AddDrinkToPlayerHand", "o:DrinkData", [&](O, u8* p, P) { for (O d : drinks) handed += d == *(O*)p; });
+    function(PP "AddCurrentSkillItemAllowOverLimit", "o:SourceSkillItem", [&](O, u8* p, P) { for (O d : tricks) tricksAdded += d == *(O*)p; });
+    for (auto [n, sig] : std::map<const char*, const char*>{
+             {PP "SetSkillRank", "i:SkillItemID i:NewRank"}, {PP "AchieveEnding", "i:EndingID"}, {"SearchModeSubsystem.SetKeyItemDisplaysForceHidden", "b:bHidden"}, {"SoulSubsystem.SetDisableAutoLevelAdvance", "b:bDisable"},
+             {"MainGameSubsystem.BlessDrinkByDrinkID", "i:DrinkID i:ReturnValue"}, {"MainGameSubsystem.BanDrinkFromDeckOptionByDrinkID", "i:DrinkID i:ReturnValue"}, {"MainGameSubsystem.SetDialogueVisible", "b:bVisible f:duration"},
+             {"MainGameSubsystem.RestartRoundForDraw", "b:ReturnValue"}, {"Board.SloshLiquids", "f:Strength"}, {"Board.ChobiShowBoard", "f:SpeedRate"}, {"Board.ChobiHideBoard", "f:SpeedRate"},
+             {"DrunkEffectPostProcess.ChobiSetDrunkLevel", "i:Level"}, {"NegaPulseSubsystem.Play", "f:StrengthScale f:NegaScale b:ReturnValue"}, {"AudioSubsystem.SetBGMPaused", "b:bPaused"}, {"AudioSubsystem.StopAllBGM", "f:FadeOutTime"},
+             {"GameUserSettings.SetLookYInvertedAll", "b:bInverted"}, {"GameUserSettings.SetLookSensitivityAll", "i:Step"}, {"GameUserSettings.SetQualityIndex", "i:Index"}, {PP "MarkRabbitMemoAcquired", "b:ReturnValue"}, {PP "MarkFamWon", "b:ReturnValue"}})
+        function(n, sig, [](O, u8*, P) {});
+    for (auto n : {ST "Reset", "Drinker_Bartender.StopFlipbooks", "SearchModeSubsystem.ActivateInteractPointsByWin", "SearchModeSubsystem.ActivateInteractPointsByLose", "SearchModeSubsystem.RefreshKeyItemDisplays", "SoulSubsystem.ClearSearchAssignments",
+                   "InteractObject_Rabbit.PlayVanish", PP "ResetLP", PP "RefreshEffectiveAlcoholMax", PP "AdvanceToNextRound", PP "AdvanceClearedRoundIndex", PP "ResetAllSkillRanks", PP "ClearCurrentSkillItems", PP "SaveCurrentSkillItemsToSaveData",
+                   PP "RestoreCurrentSkillItemsFromSaveData", "MainGameSubsystem.ResetCurrentTurn", "MainGameSubsystem.ClearSkillItemState", "MainGameSubsystem.SetupDrinkDeck", "MainGameSubsystem.ReturnPlayerDrinksToDeck", "Board.PlayTilt", "Board.ResetTilt",
+                   "Board.Rotate", "BP_Board_C.ShakeBoard", "Board.BeginFamTrickSuggestGlow", "Board.EndFamTrickSuggestGlow", "NegaPulseSubsystem.Stop", "AudioDirector_MainGame.RefreshBGM"}) function(n, "", [](O, u8*, P) {});
+
     WNDCLASSW wc{}; wc.lpfnWndProc = wnd; wc.lpszClassName = L"UnrealWindow"; wc.hbrBackground = (HBRUSH)(COLOR_WINDOWTEXT + 1);
     RegisterClassW(&wc);
     CreateWindowW(L"UnrealWindow", L"Fake game", WS_OVERLAPPEDWINDOW | WS_VISIBLE, 20, 20, 480, 270, nullptr, nullptr, nullptr, nullptr);
@@ -273,7 +325,7 @@ int main(int argc, char** argv) {
         }
         if (t % 10 == 0) if (FILE* f = fopen("fakegame.txt", "w")) {
             fprintf(f, "coins=%d lp=%d level=%d xp=%d femme=%d/%d femmeBusted=%d player=%d/%d playerBusted=%d turn=%d gauge=%d gain=%.2f speed=%.2f femmeSpeed=%.2f "
-                       "drink3=%d drink3tp=%d peek=%d blind=%d sealed=%d req=%d soulCost=%d reroll=%d trip=%.2f maxcoins=%d search=%d fx=%d nega=%d unlocked=%d ranked=%d souls=%d keys=%d saved=%d saveCoins=%d\ncalls=%s\n",
+                       "drink3=%d drink3tp=%d peek=%d blind=%d sealed=%d req=%d soulCost=%d reroll=%d trip=%.2f maxcoins=%d search=%d fx=%d nega=%d unlocked=%d ranked=%d souls=%d keys=%d saved=%d saveCoins=%d scaleF=%.2f rotF=%.2f hidF=%d added=%d tricksAdded=%d handed=%d bursts=%d hops=%d flying=%d fade=%.2f gravity=%.2f cinema=%d fov=%.0f famReq=%d rate0=%d ptp=%d lpNow=%d\ncalls=%s\n",
                     I(pp, PP "CurrentCoins"), I(pp, PP "CurrentLP"), I(pp, PP "CurrentPlayerLevel"), I(pp, PP "CurrentTotalXP"), I(fc, ST "AlcoholCurrent"), I(fc, ST "AlcoholMax"), F<u8>(fc, ST "bBusted"),
                     I(pc, ST "AlcoholCurrent"), I(pc, ST "AlcoholMax"), F<u8>(pc, ST "bBusted"), I(mg, "MainGameSubsystem.CurrentTurn"), I(mg, "MainGameSubsystem.FamRuleGauge"), F<float>(mg, "MainGameSubsystem.CoinGainedMultiplier"),
                     F<float>(ws, "@WorldSettings.TimeDilation"), F<float>(femme, "@Actor.CustomTimeDilation"), I(drinks[3], "DrinkDataAsset.Alcohol"), I(drinks[3], "DrinkDataAsset.TP"),
@@ -282,7 +334,7 @@ int main(int argc, char** argv) {
                     F<u8>(tricks[2], "SkillItemDataAsset.bIsSealed"), I(tricks[0], "SkillItemDataAsset.RequiredAlcohol"),
                     [&] { for (int i = 0; i < gObjects.num; i++) { O o = *(O*)((u8*)gObjects.chunks[0] + i * 0x18 + 8); if (at<u64*>(o, 0) == gVtOf["SoulDataAsset"] && !(at<u32>(o, 8) & 0x10)) return I(o, "SoulDataAsset.RequiredCoin"); } return -1; }(),
                     I(gl, "GameLevelDataAsset.RerollCostBase"), F<float>(ru, RU "TripDeathChance"), I(ru, RU "MaxCoins"), I(sr, "SearchModeSubsystem.CurrentCanSearchCount"), F<u8>(us, "GameUserSettings.bSpecialScreenEffect"), F<u8>(np, "NegaPulseDataAsset.bEnabled"),
-                    unlocked, ranked, soulsGot, keys, saved, I(sv, "SaveGame.Coins"), gCalls.c_str());
+                    unlocked, ranked, soulsGot, keys, saved, I(sv, "SaveGame.Coins"), get3(scale, femme, 1).x, get3(rot, femme, 0).y, int(hidden[femme]), added, tricksAdded, handed, bursts, hops, flying, fade, F<float>(move, "@CharacterMovementComponent.GravityScale"), F<u8>(cam, "GameplayCamerasPlayerCameraManager.bEnableLetterbox"), F<float>(cam, "GameplayCamerasPlayerCameraManager.SearchCameraFOVOverride"), I(fs, "FamSkillItemDataAsset.RequiredFamAlcoholPercent"), I(tricks[0], "SkillItemDataAsset.RandomDrawRate"), I(pc, ST "TotalTP"), I(pp, PP "CurrentLP"), gCalls.c_str());
             fclose(f);
         }
         MsgWaitForMultipleObjects(0, nullptr, FALSE, 8, QS_ALLINPUT);

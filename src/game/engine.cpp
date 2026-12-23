@@ -22,6 +22,7 @@ static std::string tr(std::string s) {
         {"game thread busy, try again", "gioco occupato, riprova"},
         {"previous call still running", "la chiamata precedente è ancora in corso"},
         {"call started but did not finish", "chiamata avviata ma non conclusa"},
+        {"the game is busy, try again", "il gioco è occupato, riprova"},
         {"ProcessEvent self-test failed: game functions disabled", "verifica di ProcessEvent fallita: funzioni di gioco disattivate"},
         {"cannot write snapshot.ini", "impossibile scrivere snapshot.ini"}, {"invalid maximum", "massimo non valido"},
         {"parameter", "parametro"},
@@ -48,7 +49,7 @@ int Engine::find(const std::string& id) const {
 
 void Engine::push(std::function<void()> fn) {
     std::lock_guard<std::mutex> l(qm_);
-    if (queue_.size() < 64) queue_.push_back(std::move(fn));
+    if (queue_.size() < 256) queue_.push_back(std::move(fn));
 }
 
 void Engine::say(const std::string& it, const std::string& en, bool err) {
@@ -123,7 +124,15 @@ void Engine::turnOff(int i) {
     }
     s.orig.clear();
     if (list_[i].stop && game.status == Game::Status::Ready) {
-        try { list_[i].stop(*this); } catch (const std::exception&) {}
+        int saved = current_;
+        current_ = i;  // memo() e hold() devono riferirsi a questo interruttore
+        try {
+            list_[i].stop(*this);
+        } catch (const std::exception& e) {
+            say(std::string(list_[i].it) + ": ripristino non riuscito (" + tr(e.what()) + ")",
+                std::string(list_[i].en) + ": could not restore (" + e.what() + ")", true);
+        }
+        current_ = saved;
     }
     s.memo.clear();
     s.lastErr.clear();
@@ -237,14 +246,14 @@ bool Engine::available(const Feature& f) {
     return true;
 }
 
-void Engine::ticks() {
+void Engine::ticks(bool slow) {
     ULONGLONG now = GetTickCount64();
-    if (now < nextTick_ || game.status != Game::Status::Ready) return;
-    inTicks_ = true;
+    if (now < (slow ? nextSlow_ : nextTick_) || game.status != Game::Status::Ready) return;
+    if (!slow) inTicks_ = true;  // durante un tick lento quelli rapidi continuano (onWait)
     int saved = current_;
     for (size_t i = 0; i < list_.size(); i++) {
         State& s = st_[i];
-        if (!s.on || !list_[i].tick) continue;
+        if (!s.on || !list_[i].tick || list_[i].slow != slow) continue;
         current_ = int(i);
         try {
             list_[i].tick(*this, s.value);
@@ -258,8 +267,8 @@ void Engine::ticks() {
         }
     }
     current_ = saved;
-    inTicks_ = false;
-    nextTick_ = GetTickCount64() + 100;
+    if (!slow) inTicks_ = false;
+    (slow ? nextSlow_ : nextTick_) = GetTickCount64() + (slow ? 200 : 100);
 }
 
 void Engine::step() {
@@ -279,6 +288,7 @@ void Engine::step() {
         nextPub_ = 0;
     }
     ticks();
+    ticks(true);
     if (GetTickCount64() >= nextPub_) publish();
 }
 

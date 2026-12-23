@@ -303,17 +303,25 @@ void Game::selfTest() {
     u64 p = progress();
     if (!p || !canCall(probe)) throw MemError("load a save first");
     callsTested_ = true;
-    i32 got = 0;
-    try {
-        got = i32(call(p, probe));
-    } catch (...) {
-        callsTested_ = false;  // thread occupato: non dice nulla sulla validita'
-        throw;
+    // le monete possono cambiare proprio durante la prova: vale solo un confronto a valore fermo
+    const char* coins = "PlayerProgressSubsystem.CurrentCoins";
+    for (int i = 0; i < 20; i++) {
+        i32 before = geti(p, coins), got = 0;
+        try {
+            got = i32(call(p, probe));
+        } catch (...) {
+            callsTested_ = false;  // thread occupato: non dice nulla sulla validita'
+            throw;
+        }
+        i32 after = geti(p, coins);
+        if (got == before || got == after) return;
+        if (before == after) {
+            callsBroken_ = true;
+            throw MemError("ProcessEvent self-test failed: game functions disabled");
+        }
     }
-    if (got != geti(p, "PlayerProgressSubsystem.CurrentCoins")) {
-        callsBroken_ = true;
-        throw MemError("ProcessEvent self-test failed: game functions disabled");
-    }
+    callsTested_ = false;
+    throw MemError("the game is busy, try again");
 }
 
 std::vector<u8> Game::pack(const std::string& fn, const std::vector<Arg>& args, size_t bytes) {
@@ -324,7 +332,7 @@ std::vector<u8> Game::pack(const std::string& fn, const std::vector<Arg>& args, 
     for (auto& a : args) {
         auto it = f->params.find(a.name);
         if (it == f->params.end()) throw MemError(fn + ": parameter " + a.name + " changed");
-        memcpy(buf.data() + it->second.offset, &a.raw, a.size);
+        memcpy(buf.data() + it->second.offset, a.size > 8 ? static_cast<const void*>(a.wide) : &a.raw, a.size);
     }
     return buf;
 }
@@ -344,6 +352,13 @@ u64 Game::call(u64 obj, const std::string& fn, const std::vector<Arg>& args) {
     u64 v = 0;
     char t = ret->second.type;
     proc_.read(params + ret->second.offset, &v, t == 'b' || t == 'y' ? 1 : t == 'o' || t == 'n' ? 8 : 4);
+    return v;
+}
+
+std::array<double, 3> Game::callVec(u64 obj, const std::string& fn) {
+    call(obj, fn);
+    std::array<double, 3> v{};
+    proc_.read(gt_.paramBuffer() + refl_->function(fn)->params.at("ReturnValue").offset, v.data(), 24);
     return v;
 }
 

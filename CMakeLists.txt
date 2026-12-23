@@ -22,7 +22,7 @@ endif()
 
 add_library(dgr STATIC
   src/core/process.cpp src/core/profile.cpp src/core/reflection.cpp src/core/gamethread.cpp
-  src/game/game.cpp src/game/engine.cpp src/game/catalog.cpp)
+  src/game/game.cpp src/game/engine.cpp src/game/catalog.cpp src/game/catalog_more.cpp)
 target_link_libraries(dgr PUBLIC psapi version user32)
 
 add_executable(DGR-Cheats WIN32 src/ui/main.cpp src/ui/canvas.cpp src/ui/app.cpp src/ui/app.rc)

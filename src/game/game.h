@@ -1,5 +1,6 @@
 #pragma once
 // Vista ad alto livello del gioco: oggetti vivi, lettura/scrittura per nome, chiamate di funzione.
+#include <array>
 #include <functional>
 #include <memory>
 #include <set>
@@ -12,9 +13,12 @@ struct Arg {
     const char* name;
     u64 raw;
     u32 size;
+    u8 wide[24] = {};  // FVector/FRotator (3 double) o FLinearColor (4 float)
     static Arg i(const char* n, i32 v) { return {n, u32(v), 4}; }
     static Arg f(const char* n, float v) { u32 r; memcpy(&r, &v, 4); return {n, r, 4}; }
     static Arg b(const char* n, bool v) { return {n, u64(v), 1}; }
+    static Arg v(const char* n, double x, double y, double z) { Arg a{n, 0, 24}; double d[3] = {x, y, z}; memcpy(a.wide, d, 24); return a; }
+    static Arg c(const char* n, float r, float g, float b) { Arg a{n, 0, 16}; float d[4] = {r, g, b, 1}; memcpy(a.wide, d, 16); return a; }
     static Arg p(const char* n, u64 v) { return {n, v, 8}; }  // puntatore o FName
 };
 
@@ -66,6 +70,8 @@ public:
     // --- funzioni di gioco, sul game thread ------------------------------------
     bool canCall(const std::string& fn);
     u64 call(u64 obj, const std::string& fn, const std::vector<Arg>& args = {});
+    // Come call(), per funzioni che restituiscono un FVector o FRotator
+    std::array<double, 3> callVec(u64 obj, const std::string& fn);
     // Stessa funzione su molti oggetti/argomenti, in un solo frame. Restituisce quante chiamate.
     int callMany(const std::string& fn, const std::vector<std::pair<u64, std::vector<Arg>>>& calls);
     // Variante verificata in gioco sulla build nota: implementazione diretta se il prologo combacia.

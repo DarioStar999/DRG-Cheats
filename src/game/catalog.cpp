@@ -1,62 +1,6 @@
 // Tutte le funzioni del menu. Per aggiungerne una basta una riga qui: GUI, CLI, hotkey,
 // controllo di disponibilita' e ripristino dei valori funzionano da soli.
-#include <algorithm>
-#include <cmath>
-#include <fstream>
-
-#include "features.h"
-
-#define ST "DrinkerStatusComponent."
-#define PP "PlayerProgressSubsystem."
-#define MG "MainGameSubsystem."
-#define RU "MainGameRuleDataAsset."
-#define DR "DrinkDataAsset."
-#define SK "SkillItemDataAsset."
-#define LV "GameLevelDataAsset."
-#define SG "SaveGame."
-#define SE "SearchModeSubsystem."
-#define US "GameUserSettings."
-#define SO "SoulDataAsset."
-
-namespace {
-using E = Engine&;
-using Obj = std::function<u64(E)>;
-
-u64 femme(E e) { u64 c = e.game.femme(); e.need(c, "Femme non presente", "Femme not present"); return c; }
-u64 player(E e) { u64 c = e.game.player(); e.need(c, "giocatore non presente", "player not present"); return c; }
-u64 prog(E e) { u64 c = e.game.progress(); e.need(c, "carica prima un salvataggio", "load a save first"); return c; }
-u64 match(E e) { u64 c = e.game.match(); e.need(c, "entra in una sfida", "enter a match"); return c; }
-u64 rule(E e) { u64 c = e.game.rule(); e.need(c, "regole non caricate", "rules not loaded"); return c; }
-u64 save(E e) { u64 c = e.game.save(); e.need(c, "carica prima un salvataggio", "load a save first"); return c; }
-u64 only(E e, const char* cls) { u64 c = e.game.one(cls); e.need(c, "oggetto non caricato ora", "object not loaded right now"); return c; }
-u64 search(E e) { return only(e, "SearchModeSubsystem"); }
-u64 settings(E e) { return only(e, "GameUserSettings"); }
-
-// scrittura diretta, usata dai freeze: niente game thread, nessuna attesa
-void pour(E e, u64 c, int v) {
-    if (e.game.geti(c, ST "AlcoholCurrent") == v) return;
-    int mx = e.game.geti(c, ST "AlcoholMax");
-    e.game.seti(c, ST "AlcoholCurrent", v);
-    e.game.set<float>(c, ST "AlcoholCurrentPercent", mx > 0 ? std::min(1.f, float(v) / mx) : 0.f);
-}
-
-int alc(E e, u64 c) { return e.game.geti(c, ST "AlcoholCurrent"); }
-int lim(E e, u64 c) { return e.game.geti(c, ST "AlcoholMax"); }
-
-std::string snapFile() {
-    std::wstring w = dataDir() + L"\\snapshot.ini";
-    int n = WideCharToMultiByte(CP_ACP, 0, w.c_str(), -1, nullptr, 0, nullptr, nullptr);
-    std::string s(n, 0);
-    WideCharToMultiByte(CP_ACP, 0, w.c_str(), -1, &s[0], n, nullptr, nullptr);
-    s.resize(n - 1);
-    return s;
-}
-
-const char* const kSnap[] = {PP "CurrentCoins", PP "CurrentAlcoholMax", PP "PersistentAlcoholMaxBonus", PP "CurrentLP",
-                             PP "CurrentMaxLP", PP "CurrentPlayerLevel", PP "CurrentTotalXP", PP "BaseHandLimit",
-                             PP "InitialActiveTrickCount", PP "CurrentRound", PP "ClearedRound",
-                             PP "CurrentGameLevel", PP "CurrentLevelWinCount"};
-}  // namespace
+#include "catalog.h"
 
 void Engine::build() {
     auto add = [&](const char* id, Cat c, Kind k, const char* it, const char* en, const char* itD, const char* enD,
@@ -371,13 +315,13 @@ void Engine::build() {
     keepValue("rule.overkillcoin", C, "Monete per overkill", "Coins per overkill", "Premio per ogni punto oltre il limite", "Reward for each point past the limit", rule, RU "OverkillCoinPerAlcohol", 100, 0, 99999, 10);
     keepValue("rule.overkillmargin", C, "Margine overkill", "Overkill margin", "Punti oltre il limite per far scattare l'overkill", "Points past the limit to trigger overkill", rule, RU "OverkillAlcoholMargin", 1, 0, 999);
     keepValue("rule.discard", C, "Monete per scarto", "Coins per discard", "Valore di ogni carta scartata", "Value of each discarded card", rule, RU "HandDiscardCoinPerCard", 100, 0, 99999, 10);
-    keepValue("rule.special", C, "Drink speciali più frequenti", "More special drinks", "Peso dei drink speciali nel mazzo", "Weight of special drinks in the deck", rule, RU "SpecialDrinkRatePerKind", 50, 0, 1000, 5);
+    keepValue("rule.special", C, "Più drink speciali", "More special drinks", "Peso dei drink speciali nel mazzo", "Weight of special drinks in the deck", rule, RU "SpecialDrinkRatePerKind", 50, 0, 1000, 5);
     keepValue("rule.gauge", C, "Lunghezza gauge Fam", "Fam gauge length", "Più è lunga, più tardi scatta la regola", "The longer it is, the later her rule triggers", rule, RU "FamRuleGaugeMax", 999, 1, 9999);
     keepValue("rule.initcoins", C, "Monete iniziali", "Starting coins", "Per la prossima nuova partita", "For the next new game", rule, RU "InitialCoins", 5000, 0, 999999, 100);
     keepValue("rule.initalc", C, "Limite alcol iniziale", "Starting alcohol limit", "Per la prossima nuova partita", "For the next new game", rule, RU "InitialAlcoholMax", 60, 1, 9999);
     keepAll("rule.reroll", C, "Reroll gratis", "Free rerolls", "Il costo base del reroll diventa zero", "The base reroll cost becomes zero", {"GameLevelDataAsset"}, LV "RerollCostBase", 0);
     keepAllValue("rule.victory", C, "Premio vittoria", "Victory reward", "Moltiplicatore monete a fine sfida", "Coin multiplier at the end of a match", "GameLevelDataAsset", LV "VictoryCoinMultiplier", 10, 0, 1000);
-    keepValue("rule.selfdestruct", C, "Usi prima dell'autodistruzione", "Uses before self-destruct", "Quante volte puoi abusare dello stesso trick", "How often you can overuse the same trick", rule, RU "SelfDestructUseCount", 999, 1, 9999);
+    keepValue("rule.selfdestruct", C, "Usi prima di distruggersi", "Uses before self-destruct", "Quante volte puoi abusare dello stesso trick", "How often you can overuse the same trick", rule, RU "SelfDestructUseCount", 999, 1, 9999);
 
     // ============================================================ ESPLORAZIONE
     C = Cat::Explore;
@@ -409,8 +353,8 @@ void Engine::build() {
             e.say(std::to_string(n) + " elementi", std::to_string(n) + " items");
         });
     };
-    grant("soul.all", "Ottieni tutte le anime", "Get every soul", "Permanente: salva uno snapshot prima", "Permanent: take a snapshot first", "SoulDataAsset", SO "bIsEnabled", SO "SoulID", "SoulSubsystem.AcquireSoul", "SoulID");
-    grant("key.all", "Ottieni tutti gli oggetti chiave", "Get every key item", "Permanente: salva uno snapshot prima", "Permanent: take a snapshot first", "KeyItemDataAsset", "KeyItemDataAsset.bIsEnabled", "KeyItemDataAsset.KeyItemID", "SoulSubsystem.GrantKeyItem", "KeyItemID");
+    grant("soul.all", "Ottieni tutte le anime", "Get every soul", "Permanente: prima fai la copia dei salvataggi", "Permanent: back up your saves first", "SoulDataAsset", SO "bIsEnabled", SO "SoulID", "SoulSubsystem.AcquireSoul", "SoulID");
+    grant("key.all", "Ottieni tutti gli oggetti chiave", "Get every key item", "Permanente: prima fai la copia dei salvataggi", "Permanent: back up your saves first", "KeyItemDataAsset", "KeyItemDataAsset.bIsEnabled", "KeyItemDataAsset.KeyItemID", "SoulSubsystem.GrantKeyItem", "KeyItemID");
 
     // ============================================================ MONDO E SALVATAGGIO
     C = Cat::World;
@@ -461,21 +405,8 @@ void Engine::build() {
                    e.game.seti(s, b, e.game.geti(p, a));
            });
     invoke("save.now", C, "Salva adesso", "Save now", "Chiama il salvataggio del gioco", "Calls the game's own save", prog, PP "AsyncSaveData");
-    action("snap.save", C, "Crea snapshot", "Take snapshot", "Mette da parte le tue statistiche attuali", "Stores your current stats", {kSnap, kSnap + std::size(kSnap)},
-           [](E e) {
-               u64 p = prog(e);
-               std::ofstream o(snapFile(), std::ios::trunc);
-               for (auto* f : kSnap) o << f << "=" << e.game.geti(p, f) << "\n";
-               if (!o) throw MemError("cannot write snapshot.ini");
-           });
-    action("snap.load", C, "Ripristina snapshot", "Restore snapshot", "Rimette le statistiche messe da parte", "Puts the stored stats back", {kSnap, kSnap + std::size(kSnap)},
-           [](E e) {
-               u64 p = prog(e);
-               std::ifstream i(snapFile());
-               std::map<std::string, int> kv;
-               for (std::string l; std::getline(i, l);)
-                   if (size_t q = l.find('='); q != std::string::npos) kv[l.substr(0, q)] = atoi(l.c_str() + q + 1);
-               for (auto* f : kSnap) e.need(kv.count(f), "nessuno snapshot salvato", "no snapshot stored");
-               for (auto* f : kSnap) e.game.seti(p, f, kv[f]);
-           });
+    action("snap.save", C, "Crea snapshot", "Take snapshot", "Mette da parte le tue statistiche attuali", "Stores your current stats", {kSnap, kSnap + std::size(kSnap)}, [](E e) { snapSave(e, 1); });
+    action("snap.load", C, "Ripristina snapshot", "Restore snapshot", "Rimette le statistiche messe da parte", "Puts the stored stats back", {kSnap, kSnap + std::size(kSnap)}, [](E e) { snapLoad(e, 1); });
+
+    buildMore();
 }

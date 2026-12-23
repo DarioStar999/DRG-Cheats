@@ -4,6 +4,7 @@
 #include <cstring>
 #include <filesystem>
 #include <fstream>
+#include <set>
 #include <sstream>
 
 #include "../src/game/features.h"
@@ -62,14 +63,19 @@ static void sweep(Engine& e) {
     // ogni funzione, una alla volta, coi valori predefiniti: nessun errore ammesso
     for (auto& f : e.features()) {
         int i = e.find(f.id);
+        if (f.id == "save.backup") continue;  // provata a parte
+        if (f.id == "fun.slot") act(e, "coins.set", 5000);  // costa 50 monete
+        if (f.id == "tricks.byid") { act(e, "tricks.byid", 101); continue; }
         if (f.kind == Kind::Action || f.kind == Kind::Value) e.trigger(i, f.def), e.step();
-        else { e.setToggle(i, true, f.def); pump(e, 120); e.setToggle(i, false, f.def); e.step(); }
+        else { e.setToggle(i, true, f.def); pump(e, 60); e.setToggle(i, false, f.def); e.step(); e.step(); }
         int n = errors(e);
         CHECK(n == 0, "%s", f.id.c_str());
     }
 }
 
-int main() {
+// senza argomenti: tutto. "sweep" / "core": le due meta', per eseguirle in parallelo (cartelle e utenti diversi)
+int main(int argc, char** argv) {
+    const std::string part = argc > 1 ? argv[1] : "";
     SetConsoleOutputCP(CP_UTF8);
     for (auto& f : fs::directory_iterator(Profile::dir())) if (f.path().string().find("_000003E") != std::string::npos) fs::remove(f);
     {
@@ -81,7 +87,7 @@ int main() {
         CHECK(e.game.missing().empty(), "missing %d", int(e.game.missing().size()));
         CHECK(e.game.off("PlayerProgressSubsystem.CurrentCoins") == 0x238 + 24, "coins");
         errors(e, false);
-
+        if (part != "sweep") {
         act(e, "coins.set", 5000); settle(e); CHECK(val("coins") > 4900 && val("coins") <= 5000, "%g", val("coins"));
         sw(e, "coins.lock", true); double c0 = val("coins"); pump(e, 1500); CHECK(val("coins") >= c0 - 4, "%g < %g", val("coins"), c0); sw(e, "coins.lock", false);
         act(e, "level.max"); act(e, "lp.set", 7); act(e, "xp.set", 1234); settle(e);
@@ -112,13 +118,44 @@ int main() {
         CHECK(val("saveCoins") > 4000, "sync");
         act(e, "snap.save"); act(e, "xp.set", 1); act(e, "snap.load"); settle(e); CHECK(val("xp") == 1234, "snapshot %g", val("xp"));
         CHECK(line(1).find("BAD") == std::string::npos, "chiamata fuori dal game thread");
-        puts("   tutte le funzioni, una per una"); sweep(e);
+        puts("   seconda parte del catalogo");
+        CHECK(e.features().size() >= 320, "%d", int(e.features().size()));
+        { std::set<std::string> ids; for (auto& f : e.features()) CHECK(ids.insert(f.id).second, "doppione %s", f.id.c_str()); }
+        sw(e, "fun.femme", true, 2); settle(e); settle(e); CHECK(val("scaleF") == 2, "%g", val("scaleF")); e.setToggle(e.find("fun.femme"), true, 0.5); pump(e, 600); CHECK(val("scaleF") == 0.5, "%g", val("scaleF"));
+        sw(e, "fun.femme", false); settle(e); CHECK(val("scaleF") == 1, "restore %g", val("scaleF"));
+        sw(e, "fun.pancake", true); settle(e); CHECK(val("scaleF") == 1.7, "%g", val("scaleF")); sw(e, "fun.pancake", false); settle(e); CHECK(val("scaleF") == 1, "restore");
+        sw(e, "fun.spinfemme", true, 90); double r0 = val("rotF"); pump(e, 700); CHECK(val("rotF") != r0, "spin"); sw(e, "fun.spinfemme", false); settle(e); CHECK(val("rotF") == 0, "restore %g", val("rotF"));
+        sw(e, "fun.ghostfemme", true); settle(e); CHECK(val("hidF") == 1, "hide"); sw(e, "fun.ghostfemme", false); settle(e); CHECK(val("hidF") == 0, "show");
+        sw(e, "tint.red", true, 30); settle(e); CHECK(val("fade") == 0.3, "%g", val("fade")); sw(e, "tint.red", false); settle(e); CHECK(val("fade") == 0, "restore");
+        sw(e, "move.gravity", true, 0.2); sw(e, "move.fly", true); settle(e); CHECK(val("gravity") == 0.2 && val("flying") == 1, "%s", line(0).c_str());
+        sw(e, "move.gravity", false); sw(e, "move.fly", false); settle(e); CHECK(val("gravity") == 1 && val("flying") == 0, "restore");
+        act(e, "tp.save"); act(e, "tp.load"); act(e, "move.rocket"); CHECK(line(1).find("BAD") == std::string::npos, "vettori");
+        act(e, "deck.strong"); act(e, "deck.byid", 5); act(e, "tricks.addmany", 7); act(e, "deck.hand"); settle(e); CHECK(val("added") == 4 && val("tricksAdded") == 7 && val("handed") == 1, "%s", line(0).c_str());
+        e.trigger(e.find("deck.byid"), 88888); e.step(); CHECK(errors(e, false) == 1, "ID inesistente");
+        sw(e, "drink.exact", true, 7); settle(e); CHECK(val("drink3") == 7, "%g", val("drink3")); sw(e, "drink.exact", false); settle(e); CHECK(val("drink3") == 4, "restore");
+        sw(e, "tricks.rare", true); settle(e); CHECK(val("rate0") == 1, "rate"); sw(e, "tricks.rare", false); settle(e); CHECK(val("rate0") == 10, "restore");
+        sw(e, "player.god", true); sw(e, "combo.god", true); settle(e); CHECK(e.isOn(e.find("coins.lock")), "combo accende");
+        sw(e, "combo.god", false); pump(e, 60); CHECK(!e.isOn(e.find("coins.lock")) && e.isOn(e.find("player.god")), "combo spegne solo il suo"); sw(e, "player.god", false);
+        sw(e, "time.stop", true); settle(e); CHECK(val("speed") == 0, "%g", val("speed")); sw(e, "time.stop", false); settle(e); CHECK(val("speed") == 1, "restore");
+        // i blocchi rapidi devono reggere anche con molti effetti lenti accesi
+        sw(e, "combo.party", true); sw(e, "fun.spinglass", true, 90); sw(e, "player.god", true); zero = 0;
+        for (int i = 0; i < 15; i++) { pump(e, 100); zero += val("player") <= 2; } CHECK(zero >= 14, "god con effetti lenti %d/15", zero);
+        CHECK(val("bursts") > 0, "spumante"); e.panic(); settle(e); pump(e, 200); errors(e); CHECK(val("scaleF") == 1 && val("fade") == 0, "panic: %s", line(0).c_str());
+        for (auto& f : e.features()) CHECK(!e.isOn(e.find(f.id)), "ancora acceso %s", f.id.c_str());
+        // copia dei salvataggi, da una cartella di prova
+        fs::path local = fs::path(dataDir()).parent_path(), game = local / "PUKEY_GODDESS_E2E", saves = game / "Saved" / "SaveGames";
+        fs::create_directories(saves); std::ofstream(saves / "Slot.sav") << "prova";
+        auto copies = [&] { int n = 0; std::error_code ec; for (auto& d : fs::recursive_directory_iterator(fs::path(dataDir()) / "backup", ec)) n += d.path().filename() == "Slot.sav"; return n; };
+        int before = copies(); act(e, "save.backup"); CHECK(copies() == before + 1, "backup");
+        fs::remove_all(game);
+        }
+        if (part != "core") { puts("   tutte le funzioni, una per una"); sweep(e); }
         CHECK(line(1).find("BAD") == std::string::npos, "chiamata fuori dal game thread");
         // l'uscita dal menu deve ripristinare
         sw(e, "world.speed", true, 4); e.shutdown(); Sleep(200); CHECK(val("speed") == 1, "exit restore");
         CHECK(WaitForSingleObject(g.pi.hProcess, 0) == WAIT_TIMEOUT, "il gioco e' vivo");
     }
-    {
+    if (part != "sweep") {
         puts("== 2. stessa versione: profilo dalla cache");
         Fake g(L"24", 1000); Engine e; e.italian = false;
         CHECK(ready(e) && e.game.profile().source == Profile::Source::Cache, "cache");

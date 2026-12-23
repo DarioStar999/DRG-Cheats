@@ -7,7 +7,7 @@
 
 #include "game.h"
 
-enum class Cat { Femme, Player, Progress, Match, Glasses, Rules, Explore, World, Count };
+enum class Cat { Femme, Player, Progress, Match, Glasses, Rules, Explore, World, Tricks, Fun, Hard, Style, Combo, Count };
 enum class Kind {
     Action,       // pulsante
     Value,        // campo numerico + Applica
@@ -28,6 +28,7 @@ struct Feature {
     std::function<void(Engine&, double)> run;         // Action/Value: esegue. Toggle: all'accensione
     std::function<void(Engine&, double)> tick;        // Toggle: ogni 100 ms finche' e' acceso
     std::function<double(Engine&)> read;              // valore attuale, da mostrare
+    bool slow = false;                                // tick che chiama il gioco: non deve fermare i blocchi
     std::function<void(Engine&)> stop;                // Toggle: spegnimento, oltre al ripristino
 };
 
@@ -82,13 +83,15 @@ public:
     void setAlcohol(u64 comp, int v, bool clamp = true);
     void need(u64 obj, const char* it, const char* en) const;  // lancia se l'oggetto non c'e'
     double& memo(u64 obj, double init);       // memoria dell'interruttore, separata per oggetto
+    bool isOn(int index) const { return st_[index].on; }
     void say(const std::string& it, const std::string& en, bool err = false);
 
 private:
     struct Orig { u64 vt; u32 size; u64 bytes; };
     struct State { bool on = false; double value = 0; std::map<u64, std::pair<u64, Orig>> orig; std::map<u64, double> memo; std::string lastErr; };
     void build();
-    void ticks();
+    void buildMore();  // catalog_more.cpp
+    void ticks(bool slow = false);
     void turnOff(int i);
     void publish();
     bool available(const Feature& f);
@@ -103,7 +106,7 @@ private:
     Snapshot snap_;
     std::deque<LogLine> log_;
     u64 logSerial_ = 0;
-    ULONGLONG nextTick_ = 0, nextPub_ = 0;
+    ULONGLONG nextTick_ = 0, nextSlow_ = 0, nextPub_ = 0;
     std::atomic<bool> run_{false};
     std::thread th_;
 };
