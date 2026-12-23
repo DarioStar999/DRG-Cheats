@@ -29,6 +29,8 @@ add_executable(DGR-Cheats WIN32 src/ui/main.cpp src/ui/canvas.cpp src/ui/app.cpp
 target_link_libraries(DGR-Cheats dgr d2d1 dwrite dwmapi gdi32)
 if(MINGW)
   target_link_options(DGR-Cheats PRIVATE -municode)
+elseif(MSVC)
+  target_link_options(DGR-Cheats PRIVATE /MANIFEST:NO)  # il manifest e' gia' in app.rc
 endif()
 
 add_executable(dgr-cli src/cli.cpp)
