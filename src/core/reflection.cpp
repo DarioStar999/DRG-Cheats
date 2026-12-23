@@ -1,0 +1,415 @@
+#include "reflection.h"
+
+#include <algorithm>
+#include <cstring>
+
+namespace {
+constexpr u32 kPerChunk = 65536;
+constexpr u32 kFlagCDO = 0x10;
+constexpr u32 kBlockBytes = 0x20000;
+
+template <class T> T at(const std::vector<u8>& b, size_t i) {
+    T v{};
+    if (i + sizeof v <= b.size()) memcpy(&v, b.data() + i, sizeof v);
+    return v;
+}
+
+std::string strip(const std::string& s) { return s.rfind("BCS_", 0) == 0 ? s.substr(4) : s; }
+
+bool isIdent(const std::string& s) {
+    if (s.empty() || s.size() > 200) return false;
+    return std::all_of(s.begin(), s.end(), [](unsigned char c) { return c >= 32 && c < 127; });
+}
+
+char typeCode(const std::string& t) {
+    if (t == "IntProperty") return 'i';
+    if (t == "FloatProperty") return 'f';
+    if (t == "BoolProperty") return 'b';
+    if (t == "ObjectProperty" || t == "ObjectPtrProperty" || t == "ClassProperty") return 'o';
+    if (t == "ArrayProperty") return 'a';
+    if (t == "NameProperty") return 'n';
+    if (t == "ByteProperty" || t == "EnumProperty") return 'y';
+    return '?';
+}
+}  // namespace
+
+// ------------------------------------------------------------------ GUObjectArray
+
+bool Reflection::readArray(ArrayInfo& a) const {
+    u64 g = p_.base + prof_.gobjects;
+    if (!p_.tryGet(g, a.chunks) || !p_.tryGet(g + prof_.gaNum, a.num) ||
+        !p_.tryGet(g + prof_.gaChunks, a.count))
+        return false;
+    return plausiblePtr(a.chunks) && a.num >= 1000 && a.num <= 20000000 && a.count > 0 && a.count <= 4096;
+}
+
+// Un vero array di UObject ha obj->InternalIndex == posizione: verifica molto piu' forte
+// dei soli controlli di plausibilita' e ricava anche la forma di FUObjectItem.
+bool Reflection::probeItems(u64 chunks, u32& size, u32& off) const {
+    u64 c0 = 0;
+    if (!p_.tryGet(chunks, c0) || !plausiblePtr(c0)) return false;
+    std::vector<u8> raw(64 * 0x28);
+    if (!p_.tryRead(c0, raw.data(), raw.size())) return false;
+    for (u32 sz : {0x18u, 0x20u, 0x10u, 0x28u})
+        for (u32 o = 0; o + 8 <= sz; o += 8) {
+            int good = 0;
+            for (u32 i = 0; i < 64; i++) {
+                u64 obj = at<u64>(raw, i * sz + o), vt = 0;
+                u32 idx = ~0u;
+                if (plausiblePtr(obj) && p_.tryGet(obj, vt) && p_.inModule(vt) &&
+                    p_.tryGet(obj + 0xC, idx) && idx == i)
+                    good++;
+            }
+            if (good >= 16) { size = sz; off = o; return true; }
+        }
+    return false;
+}
+
+bool Reflection::findObjectArray() {
+    struct Layout { u32 num, max, chunks; };
+    // UE 5.8 (questa build) e disposizione classica FChunkedFixedUObjectArray
+    static const Layout layouts[] = {{0x8, 0xC, 0x10}, {0x14, 0x10, 0x1C}};
+    for (auto& s : p_.sections) {
+        if (!s.writable || s.size < 0x40) continue;
+        std::vector<u8> d(s.size);
+        if (!p_.tryRead(p_.base + s.rva, d.data(), d.size())) continue;
+        for (size_t i = 0; i + 0x20 <= d.size(); i += 8) {
+            u64 ptr = at<u64>(d, i);
+            if (!plausiblePtr(ptr) || p_.inModule(ptr)) continue;
+            for (auto& l : layouts) {
+                u32 num = at<u32>(d, i + l.num), mx = at<u32>(d, i + l.max), nc = at<u32>(d, i + l.chunks);
+                if (num < 1000 || num > 20000000 || mx < num || nc < (num + kPerChunk - 1) / kPerChunk ||
+                    nc > mx / kPerChunk + 1 || nc > 4096)
+                    continue;
+                u32 sz, off;
+                if (!probeItems(ptr, sz, off)) continue;
+                prof_.gobjects = u32(s.rva + i);
+                prof_.gaNum = l.num; prof_.gaMax = l.max; prof_.gaChunks = l.chunks;
+                prof_.itemSize = sz; prof_.itemObj = off;
+                return true;
+            }
+        }
+    }
+    return false;
+}
+
+void Reflection::loadObjects() {
+    objs_.clear();
+    byAddr_.clear();
+    ArrayInfo a;
+    if (!readArray(a)) return;
+    objs_.reserve(a.num);
+    std::vector<u8> raw, h(0x28);
+    for (u32 c = 0; c < a.count; c++) {
+        if (c * kPerChunk >= a.num) break;
+        u64 chunk = 0;
+        if (!p_.tryGet(a.chunks + c * 8, chunk) || !chunk) continue;
+        u32 n = std::min(kPerChunk, a.num - c * kPerChunk);
+        raw.resize(size_t(n) * prof_.itemSize);
+        if (!p_.tryRead(chunk, raw.data(), raw.size())) continue;
+        for (u32 i = 0; i < n; i++) {
+            u64 o = at<u64>(raw, size_t(i) * prof_.itemSize + prof_.itemObj);
+            if (!plausiblePtr(o) || !p_.tryRead(o, h.data(), h.size())) continue;
+            byAddr_[o] = objs_.size();
+            objs_.push_back({o, at<u64>(h, 0x10), at<u64>(h, 0x20), at<u64>(h, 0x18), at<u32>(h, 8)});
+        }
+    }
+}
+
+// ------------------------------------------------------------------ FNamePool
+
+bool Reflection::findNames() {
+    auto header = [&](u64 blk) -> u32 {
+        char b[16];
+        if (!p_.tryRead(blk, b, sizeof b)) return 0;
+        for (u32 h : {2u, 4u, 6u})
+            if (!memcmp(b + h, "None", 4)) return h;
+        return 0;
+    };
+    // prima passata: Blocks e' preceduto da CurrentBlock e CurrentByteCursor.
+    // seconda: qualunque puntatore, nel caso il contenitore sia cambiato.
+    for (int pass = 0; pass < 2; pass++) {
+        for (auto& s : p_.sections) {
+            if (!s.writable || s.size < 0x40) continue;
+            std::vector<u8> d(s.size);
+            if (!p_.tryRead(p_.base + s.rva, d.data(), d.size())) continue;
+            for (size_t i = 8; i + 8 <= d.size(); i += 8) {
+                u64 ptr = at<u64>(d, i);
+                if (!plausiblePtr(ptr) || p_.inModule(ptr)) continue;
+                if (pass == 0) {
+                    u32 block = at<u32>(d, i - 8), cursor = at<u32>(d, i - 4);
+                    if (block >= 8192 || !cursor || cursor > kBlockBytes) continue;
+                }
+                u32 h = header(ptr);
+                if (!h) continue;
+                prof_.nameBlocks = u32(s.rva + i);
+                prof_.nameHeader = h;
+                blocks_.clear();
+                // conferma: i nomi dei primi oggetti devono essere leggibili
+                int good = 0, tot = 0;
+                for (size_t k = 0; k < objs_.size() && tot < 200; k++, tot++)
+                    good += isIdent(name(objs_[k].fname));
+                if (tot && good * 10 >= tot * 9) return true;
+            }
+        }
+    }
+    prof_.nameBlocks = 0;
+    return false;
+}
+
+std::string Reflection::name(u64 fname) {
+    if (!prof_.nameBlocks) return {};
+    u32 id = u32(fname), blk = id >> 16, off = (id & 0xFFFF) * 2;
+    if (blk >= 8192) return {};
+    auto fetch = [&](std::vector<u8>& b) {
+        u64 ptr = 0;
+        if (!p_.tryGet(p_.base + prof_.nameBlocks + blk * 8ull, ptr) || !plausiblePtr(ptr)) return;
+        b.resize(kBlockBytes);
+        if (!p_.tryRead(ptr, b.data(), b.size())) b.clear();
+    };
+    auto& b = blocks_[blk];
+    if (b.empty()) fetch(b);
+    u16 hdr = at<u16>(b, off + prof_.nameHeader - 2);
+    if (!hdr && !b.empty()) {  // il blocco e' cresciuto dopo la copia
+        fetch(b);
+        hdr = at<u16>(b, off + prof_.nameHeader - 2);
+    }
+    u32 len = hdr >> 6;
+    if (!len || (hdr & 1) || off + prof_.nameHeader + len > b.size()) return {};
+    return std::string(reinterpret_cast<char*>(b.data()) + off + prof_.nameHeader, len);
+}
+
+// ------------------------------------------------------------------ layout UStruct / FField
+
+u64 Reflection::findNamed(const std::string& n, const char* metaClass) {
+    for (auto& o : objs_) {
+        auto c = byAddr_.find(o.cls);
+        if (c == byAddr_.end() || name(objs_[c->second].fname) != metaClass) continue;
+        if (name(o.fname) == n) return o.addr;
+    }
+    return 0;
+}
+
+// Usa Vector e Rotator (struct del motore, tre double) come campioni noti.
+bool Reflection::calibrate() {
+    u64 vec = findNamed("Vector", "ScriptStruct"), rot = findNamed("Rotator", "ScriptStruct");
+    if (!vec || !rot) return false;
+    auto chain = [&](u64 st, const char* const (&want)[3], u64 (&f)[3]) {
+        for (int i = 0; i < 3; i++) {
+            u64 cur = 0;
+            if (!p_.tryGet(i ? f[i - 1] + prof_.ffNext : st + prof_.childProps, cur) || !plausiblePtr(cur)) return false;
+            u64 nm = 0;
+            if (!p_.tryGet(cur + prof_.ffName, nm) || name(nm) != want[i]) return false;
+            f[i] = cur;
+        }
+        return true;
+    };
+    static const char* const xyz[3] = {"X", "Y", "Z"};
+    static const char* const pyr[3] = {"Pitch", "Yaw", "Roll"};
+    u64 v[3], r[3];
+    for (prof_.childProps = 0x28; prof_.childProps < 0x100; prof_.childProps += 8)
+        for (prof_.ffName = 0x8; prof_.ffName <= 0x48; prof_.ffName += 8)
+            for (prof_.ffNext = 0x8; prof_.ffNext <= 0x40; prof_.ffNext += 8) {
+                if (!chain(vec, xyz, v) || !chain(rot, pyr, r)) continue;
+                for (u32 o = 0x28; o < 0x90; o += 4) {
+                    bool ok = true;
+                    for (u32 i = 0; i < 3 && ok; i++) {
+                        u32 a = ~0u, b = ~0u;
+                        ok = p_.tryGet(v[i] + o, a) && p_.tryGet(r[i] + o, b) && a == i * 8 && b == i * 8;
+                    }
+                    if (!ok) continue;
+                    prof_.propOffset = o;
+                    for (u32 c = 0; c <= 0x28; c += 8)
+                        for (u32 n = 0; n <= 0x10; n += 8) {
+                            u64 fc = 0, nm = 0;
+                            if (p_.tryGet(v[0] + c, fc) && plausiblePtr(fc) && p_.tryGet(fc + n, nm) &&
+                                name(nm) == "DoubleProperty") {
+                                prof_.ffClass = c;
+                                prof_.ffClassName = n;
+                                return true;
+                            }
+                        }
+                    return false;  // senza i tipi non possiamo verificare i campi
+                }
+            }
+    prof_.childProps = 0;
+    return false;
+}
+
+std::vector<Reflection::Prop> Reflection::props(u64 st) {
+    std::vector<Prop> out;
+    u64 cur = 0;
+    p_.tryGet(st + prof_.childProps, cur);
+    for (int guard = 0; plausiblePtr(cur) && guard < 2000; guard++) {
+        u64 nm = 0, fc = 0, tn = 0, next = 0;
+        u32 off = 0;
+        if (!p_.tryGet(cur + prof_.ffName, nm) || !p_.tryGet(cur + prof_.propOffset, off) ||
+            !p_.tryGet(cur + prof_.ffClass, fc) || !p_.tryGet(fc + prof_.ffClassName, tn))
+            break;
+        out.push_back({name(nm), typeCode(name(tn)), off});
+        if (!p_.tryGet(cur + prof_.ffNext, next)) break;
+        cur = next;
+    }
+    return out;
+}
+
+// ------------------------------------------------------------------ ProcessEvent
+
+// UObject::ProcessEvent e' l'unica virtuale che controlla FunctionFlags sia per FUNC_Native (0x400)
+// sia per FUNC_HasOutParms (0x400000): cerchiamo i due "test [reg+disp32], imm32" sullo stesso campo.
+void Reflection::findProcessEvent() {
+    prof_.processEvent = 0;
+    u64 vt = 0;
+    if (objs_.empty()) return;
+    u64 obj = 0;
+    for (auto& o : objs_) if ((o.flags & kFlagCDO) && name(o.fname) == "Default__Object") obj = o.addr;
+    if (!obj || !p_.tryGet(obj, vt)) return;
+    std::vector<u8> code(0xF00);
+    for (u32 i = 0x20; i < 0x80; i++) {
+        u64 f = 0;
+        if (!p_.tryGet(vt + i * 8, f) || !p_.inCode(f) || !p_.tryRead(f, code.data(), code.size())) continue;
+        std::vector<u32> native, outp;
+        for (size_t k = 0; k + 10 <= code.size(); k++) {
+            if (code[k] != 0xF7) continue;
+            u8 m = code[k + 1];
+            if ((m >> 6) != 2 || ((m >> 3) & 7) != 0 || (m & 7) == 4) continue;
+            u32 disp = at<u32>(code, k + 2), imm = at<u32>(code, k + 6);
+            if (disp < 0x80 || disp > 0x200) continue;
+            if (imm == 0x400 && k < 0x400) native.push_back(disp);
+            if (imm == 0x400000) outp.push_back(disp);
+        }
+        for (u32 d : native)
+            if (std::find(outp.begin(), outp.end(), d) != outp.end()) { prof_.processEvent = i; return; }
+    }
+}
+
+// ------------------------------------------------------------------ funzioni
+
+void Reflection::indexFunctions() {
+    funcs_.clear();
+    if (!prof_.canReflect()) return;
+    if (objs_.empty()) loadObjects();
+    std::unordered_map<u64, bool> isFunc;
+    std::unordered_map<u64, std::string> owner;
+    for (auto& o : objs_) {
+        auto it = isFunc.find(o.cls);
+        if (it == isFunc.end()) {
+            auto c = byAddr_.find(o.cls);
+            it = isFunc.emplace(o.cls, c != byAddr_.end() && name(objs_[c->second].fname) == "Function").first;
+        }
+        if (!it->second) continue;
+        auto w = owner.find(o.outer);
+        if (w == owner.end()) {
+            auto c = byAddr_.find(o.outer);
+            w = owner.emplace(o.outer, c == byAddr_.end() ? "" : name(objs_[c->second].fname)).first;
+        }
+        if (w->second.rfind("BCS_", 0) != 0) continue;
+        Function f;
+        f.addr = o.addr;
+        funcs_[strip(w->second) + "." + name(o.fname)] = f;
+    }
+    objs_.clear();
+    objs_.shrink_to_fit();
+    byAddr_.clear();
+}
+
+Function* Reflection::function(const std::string& key) {
+    auto it = funcs_.find(key);
+    if (it == funcs_.end()) return nullptr;
+    if (!it->second.loaded) {
+        for (auto& pr : props(it->second.addr)) it->second.params[pr.name] = {pr.offset, pr.type};
+        it->second.loaded = true;
+    }
+    return &it->second;
+}
+
+// ------------------------------------------------------------------ risoluzione completa
+
+ResolveReport Reflection::resolve(const Log& log) {
+    ResolveReport r;
+    Profile known = Profile::builtin();
+    prof_ = Profile{};
+    prof_.key = Profile::keyFor(p_);
+    prof_.version = p_.fileVersion;
+    blocks_.clear();
+    funcs_.clear();
+    char b[128];
+
+    if (!findObjectArray()) { r.error = "GUObjectArray"; return r; }
+    snprintf(b, sizeof b, "GUObjectArray  +0x%X  (item 0x%X)", prof_.gobjects, prof_.itemSize);
+    log(b);
+    loadObjects();
+    if (!findNames()) { r.error = "FNamePool"; return r; }
+    snprintf(b, sizeof b, "FNamePool  +0x%X", prof_.nameBlocks);
+    log(b);
+    if (!calibrate()) { r.error = "UStruct/FProperty layout"; return r; }
+    findProcessEvent();
+    snprintf(b, sizeof b, "ProcessEvent  %s #0x%X", prof_.processEvent ? "vtable" : "not found", prof_.processEvent);
+    log(b);
+
+    // classi e CDO che ci interessano, in un'unica passata
+    std::map<std::string, u64> cls;
+    for (auto& c : schemaClasses()) cls[c.name] = 0;
+    cls["@Actor"] = cls["@WorldSettings"] = 0;
+    for (auto& o : objs_) {
+        bool cdo = (o.flags & kFlagCDO) != 0;
+        auto meta = byAddr_.find(o.cls);
+        if (meta == byAddr_.end()) continue;
+        bool klass = !cdo && objs_[meta->second].cls == o.cls;  // Class e' istanza di se stessa
+        if (!cdo && !klass) continue;
+        std::string n = name(o.fname);
+        if (cdo && n.rfind("Default__BCS_", 0) == 0) {
+            auto it = cls.find(n.substr(13));
+            u64 vt = 0;
+            if (it != cls.end() && p_.tryGet(o.addr, vt) && p_.inModule(vt))
+                prof_.vtables[it->first] = u32(vt - p_.base);
+        } else if (klass) {
+            if (n.rfind("BCS_", 0) == 0) {
+                auto it = cls.find(n.substr(4));
+                if (it != cls.end()) it->second = o.addr;
+            } else if (n == "Actor" || n == "WorldSettings") {
+                cls["@" + n] = o.addr;
+            }
+        }
+    }
+
+    std::map<std::string, std::map<std::string, Prop>> all;
+    for (auto& [n, a] : cls) {
+        if (!a) continue;
+        std::map<u32, int> uses;
+        auto ps = props(a);
+        for (auto& p : ps) uses[p.offset]++;
+        for (auto& p : ps) {
+            // due bool sullo stesso byte = bitfield: scriverlo toccherebbe gli altri flag
+            if (p.type == 'b' && uses[p.offset] > 1) p.type = '?';
+            all[n][p.name] = p;
+        }
+    }
+    for (auto& c : schemaClasses())
+        if (!prof_.vtables.count(c.name)) r.missing.push_back(c.name);
+        else if (known.vtables[c.name] != prof_.vtables[c.name]) r.changed++;
+    for (auto& f : schemaFields()) {
+        std::string full = f.name;
+        if (full[0] == '!') continue;  // non riflesso
+        size_t dot = full.find('.');
+        auto& m = all[full.substr(0, dot)];
+        auto it = m.find(full.substr(dot + 1));
+        if (it == m.end() || it->second.type != f.type) { r.missing.push_back(full); continue; }
+        prof_.fields[full] = it->second.offset;
+        if (f.offset && f.offset != it->second.offset) r.changed++;
+    }
+    for (const char* need : {"DrinkerStatusComponent", "PlayerProgressSubsystem", "MainGameSubsystem"})
+        if (!prof_.vtables.count(need)) { r.error = std::string("class ") + need; return r; }
+    prof_.source = Profile::Source::Reflection;
+    r.ok = true;
+    return r;
+}
+
+bool Reflection::validate() {
+    ArrayInfo a;
+    u32 sz = 0, off = 0;
+    if (!prof_.usable() || !readArray(a) || !probeItems(a.chunks, sz, off) || sz != prof_.itemSize ||
+        off != prof_.itemObj)
+        return false;
+    return !prof_.nameBlocks || name(0) == "None";
+}

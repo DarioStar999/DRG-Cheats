@@ -1,0 +1,30 @@
+name: build
+on:
+  push:
+  pull_request:
+  workflow_dispatch:
+permissions:
+  contents: read
+jobs:
+  msvc:
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+      - run: cmake -S . -B build -A x64
+      - run: cmake --build build --config Release
+      - uses: actions/upload-artifact@v4
+        with:
+          name: DGR-Cheats
+          path: |
+            build/Release/DGR-Cheats.exe
+            build/Release/dgr-cli.exe
+  e2e:
+    # il gioco finto contiene asm GNU: si compila con mingw, ma gira su Windows vero
+    runs-on: windows-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v4
+      - run: cmake -S . -B build -G Ninja -DCMAKE_CXX_COMPILER=g++ -DCMAKE_RC_COMPILER=windres -DDGR_TESTS=ON
+      - run: cmake --build build
+      - run: .\e2e.exe
+        working-directory: build
