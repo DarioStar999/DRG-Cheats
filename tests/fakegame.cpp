@@ -27,7 +27,8 @@ static u32 kShift = 24;
 static const u32 kPE = 0x4D, kFlags = 0xB4;  // indice di ProcessEvent, FunctionFlags
 
 static u32 fname(const std::string& s) {
-    static std::map<std::string, u32> known;
+    struct Less { bool operator()(const std::string& a, const std::string& b) const { return _stricmp(a.c_str(), b.c_str()) < 0; } };
+    static std::map<std::string, u32, Less> known;  // come gli FName veri: vince la prima grafia registrata
     auto it = known.find(s);
     if (it != known.end()) return it->second;
     if (!gNames.blocks[0]) gNames.blocks[0] = (u8*)VirtualAlloc(nullptr, 0x20000, MEM_COMMIT | MEM_RESERVE, PAGE_READWRITE);
@@ -143,6 +144,7 @@ int main(int argc, char** argv) {
     gObjects.chunks = (void**)calloc(64, 8);
     gObjects.max = 64 * 65536;
     fname("None"); fname("ByteProperty");
+    for (auto n : {"vector", "x", "Y", "pitch", "doubleproperty", "scriptstruct", "function", "currentcoins", "bcs_board", "getcoin", "returnvalue", "default__object", "package", "intproperty", "actor"}) fname(n);
     for (auto& v : gVt) for (auto& e : v) e = (u64)&nop;
     for (auto& v : gVt) v[kPE] = (u64)&fakePE;
 
@@ -161,7 +163,7 @@ int main(int argc, char** argv) {
     int k = 0;
     for (auto n : {"X", "Y", "Z"}) property(v, "DoubleProperty", n, 8 * k++);
     k = 0;
-    for (auto n : {"Pitch", "Yaw", "Roll"}) property(r, "DoubleProperty", n, 8 * k++);
+    if (!getenv("FAKE_BROKEN")) for (auto n : {"Pitch", "Yaw", "Roll"}) property(r, "DoubleProperty", n, 8 * k++);
 
     // classi del gioco, dallo stesso schema ma con campi spostati
     int vi = 2;

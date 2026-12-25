@@ -48,6 +48,7 @@ bool Game::prepare() {
     if (!prof_.usable()) {
         log("offset: new version, reading them from the game...");
         ResolveReport r = refl_->resolve([this](const std::string& s) { log(s); });
+        diag = r.diag;
         if (r.ok) {
             missing_ = r.missing;
             // LastRenderTime non e' riflesso: vale solo sulla build nota
@@ -180,10 +181,10 @@ bool Game::isAsset(u64 o) {
     if (!refl_ || !prof_.nameBlocks) return true;
     u64 out = 0, cls = 0, nm = 0;
     if (!proc_.tryGet(o + 0x20, out) || !plausiblePtr(out) || !proc_.tryGet(out + 0x10, cls) ||
-        !proc_.tryGet(cls + 0x18, nm) || refl_->name(nm) != "Package")
+        !proc_.tryGet(cls + 0x18, nm) || !nameEq(refl_->name(nm), "Package"))
         return false;
     u64 pk = 0;
-    return proc_.tryGet(out + 0x18, pk) && refl_->name(pk).rfind("/Engine/Transient", 0) != 0;
+    return proc_.tryGet(out + 0x18, pk) && !nameStarts(refl_->name(pk), "/Engine/Transient");
 }
 
 void Game::check(u64 o) const {

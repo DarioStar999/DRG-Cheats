@@ -38,6 +38,7 @@ public:
     const Process& proc() const { return proc_; }
     const Profile& profile() const { return prof_; }
     const std::vector<std::string>& missing() const { return missing_; }
+    std::string diag;  // dettagli dell'ultima lettura degli offset, se qualcosa non torna
     size_t functionCount() const { return refl_ ? refl_->functionCount() : 0; }
 
     // --- oggetti -----------------------------------------------------------

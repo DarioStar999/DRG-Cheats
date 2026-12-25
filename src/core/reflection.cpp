@@ -3,6 +3,7 @@
 #include <set>
 #include <algorithm>
 #include <cstring>
+#include <string.h>
 
 namespace {
 constexpr u32 kPerChunk = 65536;
@@ -15,24 +16,26 @@ template <class T> T at(const std::vector<u8>& b, size_t i) {
     return v;
 }
 
-std::string strip(const std::string& s) { return s.rfind("BCS_", 0) == 0 ? s.substr(4) : s; }
-
 bool isIdent(const std::string& s) {
     if (s.empty() || s.size() > 200) return false;
     return std::all_of(s.begin(), s.end(), [](unsigned char c) { return c >= 32 && c < 127; });
 }
 
-char typeCode(const std::string& t) {
-    if (t == "IntProperty") return 'i';
-    if (t == "FloatProperty") return 'f';
-    if (t == "BoolProperty") return 'b';
-    if (t == "ObjectProperty" || t == "ObjectPtrProperty" || t == "ClassProperty") return 'o';
-    if (t == "ArrayProperty") return 'a';
-    if (t == "NameProperty") return 'n';
-    if (t == "ByteProperty" || t == "EnumProperty") return 'y';
+char typeCode(const std::string& t0) {
+    auto t = [&](const char* n) { return nameEq(t0, n); };
+    if (t("IntProperty")) return 'i';
+    if (t("FloatProperty")) return 'f';
+    if (t("BoolProperty")) return 'b';
+    if (t("ObjectProperty") || t("ObjectPtrProperty") || t("ClassProperty")) return 'o';
+    if (t("ArrayProperty")) return 'a';
+    if (t("NameProperty")) return 'n';
+    if (t("ByteProperty") || t("EnumProperty")) return 'y';
     return '?';
 }
 }  // namespace
+
+bool nameEq(const std::string& a, const std::string& b) { return _stricmp(a.c_str(), b.c_str()) == 0; }
+bool nameStarts(const std::string& s, const std::string& p) { return _strnicmp(s.c_str(), p.c_str(), p.size()) == 0; }
 
 // ------------------------------------------------------------------ GUObjectArray
 
@@ -182,37 +185,62 @@ std::string Reflection::name(u64 fname) {
 
 // ------------------------------------------------------------------ layout UStruct / FField
 
-u64 Reflection::findNamed(const std::string& n, const char* metaClass) {
+std::vector<u64> Reflection::findNamed(const std::string& n, const char* metaClass) {
+    std::vector<u64> out;
+    std::unordered_map<u64, bool> meta;
     for (auto& o : objs_) {
-        auto c = byAddr_.find(o.cls);
-        if (c == byAddr_.end() || name(objs_[c->second].fname) != metaClass) continue;
-        if (name(o.fname) == n) return o.addr;
+        auto it = meta.find(o.cls);
+        if (it == meta.end()) {
+            auto c = byAddr_.find(o.cls);
+            it = meta.emplace(o.cls, c != byAddr_.end() && nameEq(name(objs_[c->second].fname), metaClass)).first;
+        }
+        if (it->second && nameEq(name(o.fname), n)) out.push_back(o.addr);
     }
-    return 0;
+    return out;
 }
 
 // Usa Vector e Rotator (struct del motore, tre double) come campioni noti.
 bool Reflection::calibrate() {
-    u64 vec = findNamed("Vector", "ScriptStruct"), rot = findNamed("Rotator", "ScriptStruct");
-    if (!vec || !rot) return false;
+    auto vec = findNamed("Vector", "ScriptStruct"), rot = findNamed("Rotator", "ScriptStruct");
+    stage_ = vec.empty() || rot.empty() ? "Vector/Rotator not found" : "properties not found";
+    for (u64 v : vec)
+        for (u64 r : rot)
+            if (calibrate(v, r)) return true;
+    prof_.childProps = 0;
+    return false;
+}
+
+bool Reflection::calibrate(u64 vec, u64 rot) {
+    // i tre campi, in qualunque ordine siano concatenati
     auto chain = [&](u64 st, const char* const (&want)[3], u64 (&f)[3]) {
+        f[0] = f[1] = f[2] = 0;
+        u64 at = st + prof_.childProps;
         for (int i = 0; i < 3; i++) {
-            u64 cur = 0;
-            if (!p_.tryGet(i ? f[i - 1] + prof_.ffNext : st + prof_.childProps, cur) || !plausiblePtr(cur)) return false;
-            u64 nm = 0;
-            if (!p_.tryGet(cur + prof_.ffName, nm) || name(nm) != want[i]) return false;
-            f[i] = cur;
+            u64 cur = 0, nm = 0;
+            if (!p_.tryGet(at, cur) || !plausiblePtr(cur) || !p_.tryGet(cur + prof_.ffName, nm)) return false;
+            std::string n = name(nm);
+            int k = 0;
+            while (k < 3 && (f[k] || !nameEq(n, want[k]))) k++;
+            if (k == 3) return false;
+            f[k] = cur;
+            at = cur + prof_.ffNext;
         }
         return true;
     };
     static const char* const xyz[3] = {"X", "Y", "Z"};
     static const char* const pyr[3] = {"Pitch", "Yaw", "Roll"};
     u64 v[3], r[3];
-    for (prof_.childProps = 0x28; prof_.childProps < 0x100; prof_.childProps += 8)
-        for (prof_.ffName = 0x8; prof_.ffName <= 0x48; prof_.ffName += 8)
-            for (prof_.ffNext = 0x8; prof_.ffNext <= 0x40; prof_.ffNext += 8) {
+    for (prof_.childProps = 0x28; prof_.childProps < 0x180; prof_.childProps += 8) {
+        u64 first = 0;
+        if (!p_.tryGet(vec + prof_.childProps, first) || !plausiblePtr(first)) continue;
+        for (prof_.ffName = 0x8; prof_.ffName <= 0x60; prof_.ffName += 4) {
+            u64 nm = 0;
+            if (!p_.tryGet(first + prof_.ffName, nm)) continue;
+            std::string n = name(nm);
+            if (!nameEq(n, "X") && !nameEq(n, "Y") && !nameEq(n, "Z")) continue;
+            for (prof_.ffNext = 0x8; prof_.ffNext <= 0x90; prof_.ffNext += 8) {
                 if (!chain(vec, xyz, v) || !chain(rot, pyr, r)) continue;
-                for (u32 o = 0x28; o < 0x90; o += 4) {
+                for (u32 o = 0x20; o < 0xA0; o += 4) {
                     bool ok = true;
                     for (u32 i = 0; i < 3 && ok; i++) {
                         u32 a = ~0u, b = ~0u;
@@ -220,21 +248,74 @@ bool Reflection::calibrate() {
                     }
                     if (!ok) continue;
                     prof_.propOffset = o;
-                    for (u32 c = 0; c <= 0x28; c += 8)
-                        for (u32 n = 0; n <= 0x10; n += 8) {
-                            u64 fc = 0, nm = 0;
-                            if (p_.tryGet(v[0] + c, fc) && plausiblePtr(fc) && p_.tryGet(fc + n, nm) &&
-                                name(nm) == "DoubleProperty") {
+                    for (u32 c = 0; c <= 0x40; c += 8)
+                        for (u32 k = 0; k <= 0x20; k += 4) {
+                            u64 fc = 0, tn = 0;
+                            if (p_.tryGet(v[0] + c, fc) && plausiblePtr(fc) && p_.tryGet(fc + k, tn) &&
+                                nameEq(name(tn), "DoubleProperty")) {
                                 prof_.ffClass = c;
-                                prof_.ffClassName = n;
+                                prof_.ffClassName = k;
                                 return true;
                             }
                         }
-                    return false;  // senza i tipi non possiamo verificare i campi
+                    stage_ = "property types not found";  // senza i tipi non possiamo verificare i campi
                 }
+                if (stage_ == "properties not found") stage_ = "property offsets not found";
             }
-    prof_.childProps = 0;
+        }
+    }
     return false;
+}
+
+// Solo lettura: la memoria attorno a Vector e Rotator, con i nomi riconosciuti accanto.
+std::string Reflection::dumpLayout() {
+    std::string out;
+    char b[160];
+    auto dump = [&](const std::string& title, u64 addr, u32 size) {
+        out += title + "\n";
+        for (u32 i = 0; i < size; i += 16) {
+            u32 w[4] = {};
+            if (!p_.tryRead(addr + i, w, 16)) { out += "  ??\n"; return; }
+            snprintf(b, sizeof b, "  %03X  %08X %08X %08X %08X ", i, w[0], w[1], w[2], w[3]);
+            out += b;
+            for (u32 k = 0; k < 4; k++) {
+                std::string n = w[k] ? name(w[k]) : "";
+                if (isIdent(n) && n.size() < 40) out += " " + std::to_string(k) + ":" + n;
+            }
+            out += "\n";
+        }
+    };
+    snprintf(b, sizeof b, "objects %d  names 0x%X/%d\n", int(objs_.size()), prof_.nameBlocks, int(prof_.nameHeader));
+    out += b;
+    for (const char* n : {"Vector", "Rotator"}) {
+        auto v = findNamed(n, "ScriptStruct");
+        out += std::string(n) + ": " + std::to_string(v.size()) + " found\n";
+        if (v.empty()) {
+            // con quale metaclasse esiste, se esiste
+            int shown = 0;
+            for (auto& o : objs_) {
+                if (shown >= 8 || !nameEq(name(o.fname), n)) continue;
+                auto c = byAddr_.find(o.cls);
+                out += "  " + name(o.fname) + " is a " + (c == byAddr_.end() ? "?" : name(objs_[c->second].fname)) + "\n";
+                shown++;
+            }
+            continue;
+        }
+        dump(std::string(n) + " struct", v[0], 0x140);
+        for (u32 i = 0x28; i < 0x140; i += 8) {
+            u64 q = 0;
+            if (!p_.tryGet(v[0] + i, q) || !plausiblePtr(q) || p_.inModule(q)) continue;
+            snprintf(b, sizeof b, " -> +%X", i);
+            dump(b, q, 0xA0);
+            for (u32 k = 0; k <= 0x28; k += 8) {  // FFieldClass sta nel modulo
+                u64 m = 0;
+                if (!p_.tryGet(q + k, m) || !p_.inModule(m)) continue;
+                snprintf(b, sizeof b, " -> +%X -> +%X", i, k);
+                dump(b, m, 0x40);
+            }
+        }
+    }
+    return out;
 }
 
 std::vector<Reflection::Prop> Reflection::props(u64 st) {
@@ -263,7 +344,7 @@ void Reflection::findProcessEvent() {
     u64 vt = 0;
     if (objs_.empty()) return;
     u64 obj = 0;
-    for (auto& o : objs_) if ((o.flags & kFlagCDO) && name(o.fname) == "Default__Object") obj = o.addr;
+    for (auto& o : objs_) if ((o.flags & kFlagCDO) && nameEq(name(o.fname), "Default__Object")) obj = o.addr;
     if (!obj || !p_.tryGet(obj, vt)) return;
     std::vector<u8> code(0xF00);
     for (u32 i = 0x20; i < 0x80; i++) {
@@ -296,7 +377,7 @@ void Reflection::indexFunctions() {
         auto it = isFunc.find(o.cls);
         if (it == isFunc.end()) {
             auto c = byAddr_.find(o.cls);
-            it = isFunc.emplace(o.cls, c != byAddr_.end() && name(objs_[c->second].fname) == "Function").first;
+            it = isFunc.emplace(o.cls, c != byAddr_.end() && nameEq(name(objs_[c->second].fname), "Function")).first;
         }
         if (!it->second) continue;
         auto w = owner.find(o.outer);
@@ -305,12 +386,12 @@ void Reflection::indexFunctions() {
             w = owner.emplace(o.outer, c == byAddr_.end() ? "" : name(objs_[c->second].fname)).first;
         }
         // funzioni del gioco ("Classe.Nome"), poche del motore ("@Classe.Nome") e quelle Blueprint della lavagna
-        static const std::set<std::string> kEngine = {"Actor", "Character", "CharacterMovementComponent", "PlayerCameraManager"};
+        static const std::set<std::string, NameLess> kEngine = {"Actor", "Character", "CharacterMovementComponent", "PlayerCameraManager"};
         const std::string& own = w->second;
         std::string key;
-        if (own.rfind("BCS_", 0) == 0) key = strip(own);
+        if (nameStarts(own, "BCS_")) key = own.substr(4);
         else if (kEngine.count(own)) key = "@" + own;
-        else if (own == "BP_Board_C") key = own;
+        else if (nameEq(own, "BP_Board_C")) key = own;
         else continue;
         Function f;
         f.addr = o.addr;
@@ -350,13 +431,13 @@ ResolveReport Reflection::resolve(const Log& log) {
     if (!findNames()) { r.error = "FNamePool"; return r; }
     snprintf(b, sizeof b, "FNamePool  +0x%X", prof_.nameBlocks);
     log(b);
-    if (!calibrate()) { r.error = "UStruct/FProperty layout"; return r; }
+    if (!calibrate()) { r.error = "UStruct/FProperty layout: " + stage_; r.diag = dumpLayout(); return r; }
     findProcessEvent();
     snprintf(b, sizeof b, "ProcessEvent  %s #0x%X", prof_.processEvent ? "vtable" : "not found", prof_.processEvent);
     log(b);
 
     // classi e CDO che ci interessano, in un'unica passata
-    std::map<std::string, u64> cls;
+    std::map<std::string, u64, NameLess> cls;
     for (auto& c : schemaClasses()) cls[c.name] = 0;
     for (auto& f : schemaFields())
         if (f.name[0] == '@') cls[std::string(f.name).substr(0, std::string(f.name).find('.'))] = 0;  // classi del motore
@@ -367,13 +448,13 @@ ResolveReport Reflection::resolve(const Log& log) {
         bool klass = !cdo && objs_[meta->second].cls == o.cls;  // Class e' istanza di se stessa
         if (!cdo && !klass) continue;
         std::string n = name(o.fname);
-        if (cdo && n.rfind("Default__BCS_", 0) == 0) {
+        if (cdo && nameStarts(n, "Default__BCS_")) {
             auto it = cls.find(n.substr(13));
             u64 vt = 0;
             if (it != cls.end() && p_.tryGet(o.addr, vt) && p_.inModule(vt))
                 prof_.vtables[it->first] = u32(vt - p_.base);
         } else if (klass) {
-            if (n.rfind("BCS_", 0) == 0) {
+            if (nameStarts(n, "BCS_")) {
                 auto it = cls.find(n.substr(4));
                 if (it != cls.end()) it->second = o.addr;
             } else if (auto it = cls.find("@" + n); it != cls.end()) {
@@ -382,7 +463,7 @@ ResolveReport Reflection::resolve(const Log& log) {
         }
     }
 
-    std::map<std::string, std::map<std::string, Prop>> all;
+    std::map<std::string, std::map<std::string, Prop, NameLess>> all;
     for (auto& [n, a] : cls) {
         if (!a) continue;
         std::map<u32, int> uses;
@@ -407,6 +488,18 @@ ResolveReport Reflection::resolve(const Log& log) {
         prof_.fields[full] = it->second.offset;
         if (f.offset && f.offset != it->second.offset) r.changed++;
     }
+    // per i campi non trovati: cosa contiene adesso la loro classe
+    std::set<std::string> shown;
+    for (auto& m : r.missing) {
+        std::string c = m.substr(0, m.find('.'));
+        if (!shown.insert(c).second) continue;
+        auto k = cls.find(c);
+        r.diag += "class " + c + (k == cls.end() || !k->second ? ": not found\n" : ":\n");
+        for (auto& [n, p] : all[c]) {
+            snprintf(b, sizeof b, "  %.80s %c 0x%X\n", n.c_str(), p.type, p.offset);
+            r.diag += b;
+        }
+    }
     for (const char* need : {"DrinkerStatusComponent", "PlayerProgressSubsystem", "MainGameSubsystem"})
         if (!prof_.vtables.count(need)) { r.error = std::string("class ") + need; return r; }
     prof_.source = Profile::Source::Reflection;
@@ -420,5 +513,5 @@ bool Reflection::validate() {
     if (!prof_.usable() || !readArray(a) || !probeItems(a.chunks, sz, off) || sz != prof_.itemSize ||
         off != prof_.itemObj)
         return false;
-    return !prof_.nameBlocks || name(0) == "None";
+    return !prof_.nameBlocks || nameEq(name(0), "None");
 }

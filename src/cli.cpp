@@ -54,6 +54,7 @@ int main(int argc, char** argv) {
     do { e.step(); flush(); Sleep(10); } while (e.game.status != Game::Status::Ready && GetTickCount64() < end);
     if (e.game.status != Game::Status::Ready) {
         printf("[!] not connected: %s\n", e.game.detail.empty() ? "game not running" : e.game.detail.c_str());
+        if (cmd == "resolve" || cmd == "offsets") printf("%s", e.game.diag.c_str());
         return 2;
     }
     failed = false;
@@ -81,6 +82,7 @@ int main(int argc, char** argv) {
     Sleep(210);
     e.step();
     Snapshot s = e.snapshot();
+    if (cmd == "resolve") printf("%s", e.game.diag.c_str());
     if (cmd == "offsets") {
         const Profile& p = e.game.profile();
         printf("profile %s\nGUObjectArray 0x%X  FNamePool 0x%X  ProcessEvent #0x%X\n", p.key.c_str(), p.gobjects, p.nameBlocks, p.processEvent);
