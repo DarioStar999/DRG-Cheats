@@ -38,7 +38,8 @@ It also works if the game is updated while the menu is open. *Settings > Read of
 | Offsets of build 1.0.1.3088 | from the [documentation repo](https://github.com/DarioStar999/DGR-documentation-REV) |
 | Setting coins and alcohol through the game's setters | same functions as the old Python version |
 | Engine, all 376 features, auto-offsets | tested end to end against a simulated game process |
-| Reflection and game function calls on the **real** game | **not tested yet** |
+| Reading offsets on the **real** game | works on build 1.0.2.3104: 160 of 160 fields, 1347 functions, 0 missing |
+| Game function calls and each feature's effect on the **real** game | **not tested yet** |
 
 If the check on game functions fails, they are switched off and the rest keeps working through plain memory writes.
 
